@@ -48,6 +48,7 @@ Three factors make this more than a file copy:
 | 2026-11-23 | The project is published as a reference implementation. Phase 1 adds the question-answering agent; phase 2 adds Sentinel triage. The sample uses 50 fictional playbooks; no real SOC content is used. |
 | 2026-11-23 | The public repository contains structure, code and documentation only. Nothing is deployed and no pipeline runs from it. Configuration holds environment-variable names, never identifiers. Standard Azure names (`AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_RESOURCE_GROUP`) are used where they exist; project-specific values use the `PLAYBOOK_` prefix. |
 | 2026-11-23 | Agent platform: Azure OpenAI for the model, Azure AI Search for retrieval, a second App Service app for the agent API. |
+| 2026-12-07 | Azure OpenAI region: Central US. |
 
 ## 4. Access requirements
 
@@ -116,7 +117,7 @@ Stage behaviour as implemented is described in [architecture.md §3](architectur
 | F7 | Build | Strict build; zip package; per-page content manifest | Implemented |
 | F8 | Diff | Compare with the deployed manifest; stop if nothing changed | Implemented |
 | F9 | Preflight | Verify subscription, tenant, private networking, authentication settings and Entra assignment | Implemented |
-| F9a | Index | Chunk changed pages by heading, embed, write to a staging index; remove deleted pages | Not started |
+| F9a | Index | Chunk pages by heading, embed new or changed chunks, build one index per release; removed pages are absent from the new index | Implemented; not yet run against Azure |
 | F9b | Evaluate | Run the evaluation set against the staging index; fail below any threshold | Not started |
 | F10 | Deploy | Deploy to the staging slot, verify, swap, verify; switch the agent to the new index | Implemented except the index switch |
 | F11 | Report | JSON and Markdown: counts, rejections, diff, evaluation scores, commit, pipeline run, duration | Implemented except evaluation scores |
@@ -134,7 +135,8 @@ F9a, F9b and the agent API make up phase 1. The agent design is described in
 - Authentication through the pipeline's workload-identity-federation service connection. No personal
   access tokens, client secrets or publishing profiles.
 - Pipeline identity permissions: *Website Contributor* on the web app, *Reader* on the resource group,
-  Microsoft Graph *Application.Read.All*.
+  Microsoft Graph *Application.Read.All*; for F9a, *Search Service Contributor* and *Search Index Data
+  Contributor* on the search service and *Cognitive Services OpenAI User* on the Azure OpenAI resource.
 - `SupportsShouldProcess` on every operation that changes state; `-StopAfter` to end a run at a given
   stage.
 - Idempotent: a run with no content changes deploys nothing.
@@ -236,28 +238,26 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 
 ## 13. Open questions
 
-1. Azure OpenAI region: which region offers the required chat and embedding models with quota, and is it
-   acceptable for SOC data residency?
-2. Site generator: MkDocs Material (current implementation; requires Python on the agent) or DocFX
+1. Site generator: MkDocs Material (current implementation; requires Python on the agent) or DocFX
    (.NET)?
-3. Private endpoint (current implementation) or public endpoint with an AVD IP restriction?
-4. Agent hosting: single VM, Managed DevOps Pool or scale set?
-5. Direct deployment, or an approval gate signed off by a SOC lead?
-6. Long-term source of the playbooks: a SOC-only Azure DevOps repository, or an upstream system the
+2. Private endpoint (current implementation) or public endpoint with an AVD IP restriction?
+3. Agent hosting: single VM, Managed DevOps Pool or scale set?
+4. Direct deployment, or an approval gate signed off by a SOC lead?
+5. Long-term source of the playbooks: a SOC-only Azure DevOps repository, or an upstream system the
    pipeline synchronizes from?
-7. Front matter: strip, or render as page metadata (owner, severity, last review date)?
-8. Navigation: a mandated structure (by incident type or severity), or alphabetical?
-9. Which internal patterns are sensitive (domain suffixes, IP ranges, ticket formats)?
-10. Should page reads be logged per user to the SOC Log Analytics workspace?
+6. Front matter: strip, or render as page metadata (owner, severity, last review date)?
+7. Navigation: a mandated structure (by incident type or severity), or alphabetical?
+8. Which internal patterns are sensitive (domain suffixes, IP ranges, ticket formats)?
+9. Should page reads be logged per user to the SOC Log Analytics workspace?
 
 ## 14. Deliverables
 
 | # | Deliverable | State |
 | --- | --- | --- |
-| 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11 implemented; F9a and F9b not started |
+| 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11 and F9a implemented; F9b not started |
 | 2 | Azure Pipelines definition | Written (reference only) |
 | 3 | Bicep for the SOC resource group: plan, app, slot, private endpoint, NSG, DNS link, agent, search, model, policy assignment | Not started |
-| 4 | Pester test suite | Implemented (44 tests) |
+| 4 | Pester test suite | Implemented (58 tests) |
 | 5 | Setup runbook: Entra app and assignment, peering, RBAC, first deployment | Not started |
 | 6 | Report from the first `-WhatIf` run against the sample playbooks | Not started |
 | 7 | Evidence for acceptance criteria 4–9 and 14 | Not started |

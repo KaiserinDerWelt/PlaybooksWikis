@@ -273,6 +273,136 @@ InModuleScope PlaybookSite {
             { Read-PlaybookConfig -Path $cfg } | Should -Throw '*overlaps*'
         }
     }
+
+    Describe 'ConvertTo-PlaybookAnchor' {
+        It 'matches the heading IDs MkDocs generates' {
+            ConvertTo-PlaybookAnchor 'MITRE ATT&CK mapping' | Should -Be 'mitre-attck-mapping'
+            ConvertTo-PlaybookAnchor 'Contención inicial' | Should -Be 'contencion-inicial'
+            ConvertTo-PlaybookAnchor '`Step 1` and [the guide](x.md)' | Should -Be 'step-1-and-the-guide'
+        }
+    }
+
+    Describe 'Get-PlaybookPageUrl' {
+        It 'maps pages to directory URLs' {
+            Get-PlaybookPageUrl 'index.md' | Should -Be ''
+            Get-PlaybookPageUrl 'phishing/index.md' | Should -Be 'phishing/'
+            Get-PlaybookPageUrl 'phishing/qr-code-phishing.md' | Should -Be 'phishing/qr-code-phishing/'
+        }
+    }
+
+    Describe 'ConvertTo-PlaybookChunks' {
+        BeforeAll {
+            $text = @(
+                '---', 'dummy: true', 'id: PB-TST-001', 'category: Phishing', 'severity: High', 'attack:', '  tactics: [TA0001]',
+                '  techniques: [T1566.002, T1204.001]', '---', '', '# Test playbook', '', 'Overview text.', '',
+                '## Detection', '', '- Signal one.', '', '## Triage', '',
+                '## Containment', '', 'Isolate.', '', '### Network', '', 'Block the domain.', '',
+                '```text', '## not a heading', '```', '', '## Notes', '', 'First.', '', '## Notes', '', 'Second.'
+            ) -join "`n"
+            $chunks = @(ConvertTo-PlaybookChunks -Text $text -TargetPath 'phishing/test.md' -Title 'Test playbook')
+        }
+        It 'creates an overview chunk and one chunk per non-empty section' {
+            $chunks.Heading | Should -Be @('Test playbook', 'Detection', 'Containment', 'Network', 'Notes', 'Notes')
+            $chunks[0].Anchor | Should -Be ''
+            $chunks[0].Content | Should -Be 'Overview text.'
+        }
+        It 'builds heading paths and keeps code fences inside their section' {
+            $network = $chunks | Where-Object Heading -eq 'Network'
+            $network.HeadingPath | Should -Be 'Containment > Network'
+            $network.Content | Should -BeLike '*## not a heading*'
+        }
+        It 'numbers duplicate anchors like MkDocs' {
+            @($chunks | Where-Object Heading -eq 'Notes').Anchor | Should -Be @('notes', 'notes_1')
+        }
+        It 'carries URL and front matter metadata' {
+            $chunks[1].Url | Should -Be 'phishing/test/'
+            $chunks[1].PlaybookId | Should -Be 'PB-TST-001'
+            $chunks[1].Severity | Should -Be 'High'
+            $chunks[1].Techniques | Should -Be @('T1566.002', 'T1204.001')
+        }
+        It 'splits long sections at paragraphs, within the limit, with overlap' {
+            $paragraphs = 1..5 | ForEach-Object { "Paragraph $_ " + ('x' * 80) }
+            $long = "# T`n`n## Long`n`n" + ($paragraphs -join "`n`n")
+            $parts = @(ConvertTo-PlaybookChunks -Text $long -TargetPath 't.md' -Title 'T' -MaxChars 200 -OverlapChars 100)
+            $parts.Count | Should -BeGreaterThan 1
+            $parts | ForEach-Object { $_.Content.Length | Should -BeLessOrEqual 200 }
+            $parts.Part | Should -Be (1..$parts.Count)
+            $parts[1].Content | Should -BeLike "$(($parts[0].Content -split "`n`n")[-1])*"
+        }
+    }
+
+    Describe 'Search index naming and schema' {
+        BeforeAll {
+            $config = @{
+                search = @{ indexPrefix = 'playbooks'; chunk = @{ maxChars = 2000; overlapChars = 300; headingDepth = 3 } }
+                openai = @{ embeddingModel = 'text-embedding-3-small'; dimensions = 1536 }
+            }
+        }
+        It 'derives a stable index name from content and settings' {
+            $a = Get-PlaybookSearchIndexName -Config $config -ContentHash 'abc'
+            $a | Should -Match '^playbooks-[0-9a-f]{12}$'
+            Get-PlaybookSearchIndexName -Config $config -ContentHash 'abc' | Should -Be $a
+            Get-PlaybookSearchIndexName -Config $config -ContentHash 'abd' | Should -Not -Be $a
+            $config.search.chunk.maxChars = 1500
+            Get-PlaybookSearchIndexName -Config $config -ContentHash 'abc' | Should -Not -Be $a
+        }
+        It 'defines a keyed index with a retrievable vector field' {
+            $d = New-PlaybookSearchIndexDefinition -Name 'playbooks-x' -Dimensions 1536
+            ($d.fields | Where-Object key).name | Should -Be 'id'
+            $vector = $d.fields | Where-Object name -eq 'contentVector'
+            $vector.dimensions | Should -Be 1536
+            $vector.retrievable | Should -BeTrue
+            ($d.fields | Where-Object name -eq 'attackTechniques').filterable | Should -BeTrue
+        }
+        It 'treats a different index name as a change even when the content is unchanged' {
+            $current = [ordered]@{ contentHash = 'h'; searchIndex = 'playbooks-new'; files = [ordered]@{ 'a.md' = '1' } }
+            $deployed = @{ contentHash = 'h'; searchIndex = 'playbooks-old'; files = @{ 'a.md' = '1' } }
+            $d = Compare-PlaybookManifest -Current $current -Deployed $deployed
+            $d.NoChanges | Should -BeFalse
+            $d.DeployedIndex | Should -Be 'playbooks-old'
+            $deployed.searchIndex = 'playbooks-new'
+            (Compare-PlaybookManifest -Current $current -Deployed $deployed).NoChanges | Should -BeTrue
+        }
+    }
+
+    Describe 'Publish-PlaybookSearchIndex' {
+        BeforeAll {
+            $config = @{
+                search = @{ endpoint = 'https://search.example'; apiVersion = '2024-07-01' }
+                openai = @{ dimensions = 3; batchSize = 16 }
+            }
+            $chunks = 1..3 | ForEach-Object {
+                [pscustomobject]@{ Id = "id$_"; Page = 'p.md'; Url = 'p/'; Anchor = "a$_"; Title = 'P'; Heading = "H$_"; HeadingPath = "H$_"
+                    Part = 1; Content = "c$_"; PlaybookId = 'PB-1'; Category = 'C'; Severity = 'High'; Techniques = @('T1566')
+                    EmbedText = "e$_"; ChunkHash = "h$_" }
+            }
+            Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Method -eq 'GET' -and $Path -eq '/indexes/playbooks-new' } { [pscustomobject]@{ StatusCode = 404 } }
+            Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Method -eq 'GET' -and $Path -eq '/indexes/playbooks-old' } { [pscustomobject]@{ StatusCode = 200 } }
+            Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Method -eq 'PUT' } { [pscustomobject]@{ StatusCode = 201 } }
+            Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Path -like '*/docs/search' } {
+                [pscustomobject]@{ StatusCode = 200; Body = @{ value = @(@{ chunkHash = 'h1'; contentVector = @(0.1, 0.2, 0.3) }) } }
+            }
+            Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Path -like '*/docs/index' } {
+                [pscustomobject]@{ StatusCode = 200; Body = @{ value = @($Body.value | ForEach-Object { @{ key = $_.id; status = $true } }) } }
+            }
+            Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Path -like '*/docs/$count' } { [pscustomobject]@{ StatusCode = 200; Body = 3 } }
+            Mock Invoke-PlaybookEmbedding { , @($Inputs | ForEach-Object { , [double[]](1, 2, 3) }) }
+        }
+        It 'reuses live vectors, embeds only new chunks and uploads every chunk' {
+            $r = Publish-PlaybookSearchIndex -Config $config -Chunks $chunks -IndexName 'playbooks-new' -LiveIndexName 'playbooks-old'
+            $r.Chunks | Should -Be 3
+            $r.Reused | Should -Be 1
+            $r.Embedded | Should -Be 2
+            Should -Invoke Invoke-PlaybookEmbedding -Times 1 -Exactly -ParameterFilter { @($Inputs).Count -eq 2 -and $Inputs -notcontains 'e1' }
+            Should -Invoke Invoke-PlaybookSearchRequest -Times 1 -Exactly -ParameterFilter {
+                $Path -like '*/docs/index' -and $Body.value.Count -eq 3 -and @($Body.value | Where-Object { $null -eq $_.contentVector }).Count -eq 0
+            }
+        }
+        It 'refuses to rebuild the live index in place' {
+            Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Method -eq 'GET' -and $Path -eq '/indexes/playbooks-old' } { [pscustomobject]@{ StatusCode = 200 } }
+            { Publish-PlaybookSearchIndex -Config $config -Chunks $chunks -IndexName 'playbooks-old' -LiveIndexName 'playbooks-old' } | Should -Throw '*live index*'
+        }
+    }
 }
 
 Describe 'Publish-PlaybookSite -Offline (end to end)' -Tag 'Integration' {
@@ -359,6 +489,31 @@ Describe 'Sample data' -Tag 'Integration' {
         $report = Get-Content (Join-Path $r.ReportPath 'report.json') -Raw | ConvertFrom-Json
         $report.counts.findings | Should -Be 0
         @($report.warnings.Code | Sort-Object) | Should -Be @('TitleAdded', 'TitleAdded', 'Transcoded', 'Transcoded')
+        $report.searchIndex | Should -Match '^playbooks-[0-9a-f]{12}$'
+    }
+
+    It 'chunks the built pages with anchors that exist in the generated HTML' {
+        if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
+        $work = Join-Path $TestDrive 'playbooksite.config'
+        $chunks = InModuleScope PlaybookSite -Parameters @{ Docs = (Join-Path $work 'docs') } {
+            param($Docs)
+            foreach ($file in Get-ChildItem -LiteralPath $Docs -Recurse -Filter *.md) {
+                $text = [IO.File]::ReadAllText($file.FullName)
+                $title = [regex]::Match($text, '(?m)^# (.+)$').Groups[1].Value
+                $target = [IO.Path]::GetRelativePath($Docs, $file.FullName).Replace('\', '/')
+                ConvertTo-PlaybookChunks -Text $text -TargetPath $target -Title $title
+            }
+        }
+        $chunks.Count | Should -BeGreaterThan 400
+        @($chunks.Page | Select-Object -Unique).Count | Should -Be 64
+        foreach ($c in $chunks | Where-Object Anchor) {
+            $html = Get-Content -LiteralPath (Join-Path $work "site/$($c.Url)index.html") -Raw
+            $html | Should -Match "id=`"$([regex]::Escape($c.Anchor))`"" -Because "$($c.Page) > $($c.Heading)"
+        }
+        $questions = @(Get-Content (Join-Path $repo 'samples/eval/golden-questions.jsonl') | ConvertFrom-Json | Where-Object expected_page)
+        foreach ($q in $questions) {
+            @($chunks | Where-Object { $_.Page -eq $q.expected_page -and $_.Heading -eq $q.expected_heading }).Count | Should -BeGreaterThan 0 -Because $q.id
+        }
     }
 
     It 'has 60 evaluation questions whose expected pages exist in the built site' {
@@ -374,6 +529,30 @@ Describe 'Sample data' -Tag 'Integration' {
             Test-Path -LiteralPath $page | Should -BeTrue -Because $q.id
             Get-Content -LiteralPath $page -Raw | Should -Match "(?m)^## $([regex]::Escape($q.expected_heading))$" -Because $q.id
         }
+    }
+
+    It 'runs F9a after preflight with the release index name and the live index from production' {
+        if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
+        $cfg = New-TestConfig 'playbooksite.config.json' 'samples/playbooks'
+        $vars = 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_RESOURCE_GROUP', 'PLAYBOOK_SITE_APP_NAME', 'PLAYBOOK_SITE_AUTH_CLIENT_ID',
+            'PLAYBOOK_SOC_GROUP_OBJECT_ID', 'PLAYBOOK_SEARCH_ENDPOINT', 'PLAYBOOK_OPENAI_ENDPOINT', 'PLAYBOOK_EMBEDDING_DEPLOYMENT'
+        foreach ($v in $vars) { Set-Item "env:$v" "test-$($v.ToLowerInvariant())" }
+        try {
+            Mock -ModuleName PlaybookSite Assert-PlaybookAzureModules { }
+            Mock -ModuleName PlaybookSite Get-PlaybookDeployedManifest { @{ contentHash = 'old'; searchIndex = 'playbooks-live'; files = @{} } }
+            Mock -ModuleName PlaybookSite Test-PlaybookPreflight { [pscustomobject]@{ Check = 'mocked'; Passed = $true; Detail = '' } }
+            Mock -ModuleName PlaybookSite Publish-PlaybookSearchIndex {
+                [ordered]@{ Status = 'Built'; IndexName = $IndexName; LiveIndexName = $LiveIndexName; Pages = 64; Chunks = $Chunks.Count; Embedded = 0; Reused = 0; Seconds = 0 }
+            }
+            $r = Publish-PlaybookSite -ConfigPath $cfg -StopAfter Index -Confirm:$false
+            $r.Result | Should -Be 'StoppedAfterIndex'
+            $report = Get-Content (Join-Path $r.ReportPath 'report.json') -Raw | ConvertFrom-Json
+            $report.index.IndexName | Should -Be $report.searchIndex
+            Should -Invoke -ModuleName PlaybookSite Publish-PlaybookSearchIndex -Times 1 -Exactly -ParameterFilter {
+                $LiveIndexName -eq 'playbooks-live' -and $IndexName -like 'playbooks-*' -and $Chunks.Count -gt 400
+            }
+        }
+        finally { foreach ($v in $vars) { Remove-Item "env:$v" -ErrorAction SilentlyContinue } }
     }
 
     It 'fails closed on the planted secrets without writing their values to the report' {

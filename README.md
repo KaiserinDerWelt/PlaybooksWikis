@@ -40,6 +40,7 @@ the run before deployment (fail-closed). A report is written on every run, inclu
 | F7 Build | `mkdocs build --strict`, content manifest, zip package |
 | F8 Diff | Compare the manifest with the one in production |
 | F9 Preflight | Read-only verification of network, authentication and Entra assignment settings |
+| F9a Index | Chunk pages by heading, embed new or changed chunks, build the release's Azure AI Search index |
 | F10 Deploy | Zip deploy to the staging slot, smoke test, slot swap, production smoke test |
 | F11 Report | `report.json` and `report.md`; never contains page content or secret values |
 
@@ -51,6 +52,7 @@ Stage details and the checks performed by F9 are in [docs/architecture.md](docs/
 - Pester 5.5 or later
 - Python 3 with the packages in `requirements.txt` (MkDocs 1.6, Material for MkDocs 9.7)
 - For stages F8 to F10 only: Az.Accounts and Az.Websites, and an authenticated Azure context
+- For F9a: an Azure AI Search service and an Azure OpenAI embedding deployment, reachable from the agent
 
 ## Usage
 
@@ -79,7 +81,7 @@ Other run modes:
 | --- | --- |
 | `Publish-PlaybookSite -ConfigPath <path> -WhatIf` | Runs F1 to F8 and reports what would be deployed |
 | `Publish-PlaybookSite -ConfigPath <path> -StopAfter <stage>` | Stops after the named stage |
-| `Publish-PlaybookSite -ConfigPath <path>` | Full run; skips deployment if the content hash matches production |
+| `Publish-PlaybookSite -ConfigPath <path>` | Full run, including indexing; skips indexing and deployment if content and index settings match production |
 | `Publish-PlaybookSite -ConfigPath <path> -Force` | Full run; deploys even if the content is unchanged |
 | `Invoke-PlaybookRollback -ConfigPath <path>` | Swaps the staging slot (previous release) back into production |
 
@@ -101,6 +103,9 @@ are allowed for offline runs; the Azure stages refuse to start while any remain.
 | `PLAYBOOK_SITE_APP_NAME` | App Service app name |
 | `PLAYBOOK_SITE_AUTH_CLIENT_ID` | Client ID of the Entra app registration used by App Service authentication |
 | `PLAYBOOK_SOC_GROUP_OBJECT_ID` | Object ID of the only group permitted on that app |
+| `PLAYBOOK_SEARCH_ENDPOINT` | Azure AI Search endpoint, `https://<service>.search.windows.net` |
+| `PLAYBOOK_OPENAI_ENDPOINT` | Azure OpenAI endpoint (Central US), `https://<resource>.openai.azure.com` |
+| `PLAYBOOK_EMBEDDING_DEPLOYMENT` | Name of the embedding model deployment |
 
 `AZURE_CLIENT_ID` is not used for the App Service authentication app because Azure Identity libraries
 interpret it as the identity of the calling process.
@@ -113,10 +118,11 @@ to `secretScan.allowlist`, after review confirms a false positive.
 | Item | State |
 | --- | --- |
 | Module, stages F1 to F11 | Implemented; not yet run against Azure |
-| Pester tests | Implemented; 44 tests passing |
+| Pester tests | Implemented; 58 tests passing |
 | Architecture and task definition | Written |
 | Sample playbooks (50) and evaluation set (60 questions) | Complete; the sample set builds offline with no errors |
-| Search indexing (F9a), evaluation gate (F9b), agent API | Not started |
+| Search indexing (F9a) | Implemented; not yet run against Azure |
+| Evaluation gate (F9b), agent API | Not started |
 | Bicep templates for the resource group | Not started |
 | Microsoft Sentinel triage (phase 2) | Not started |
 

@@ -48,5 +48,22 @@
     "requirePrivateEndpoint": true,
     "checkEntraAssignment": true,
     "deployTimeoutMinutes": 20
+  },
+
+  "search": {
+    "enabled": true,
+    "endpoint": "${PLAYBOOK_SEARCH_ENDPOINT}",
+    "apiVersion": "2024-07-01",
+    "indexPrefix": "playbooks",
+    "chunk": { "maxChars": 2000, "overlapChars": 300, "headingDepth": 3 }
+  },
+
+  "openai": {
+    "endpoint": "${PLAYBOOK_OPENAI_ENDPOINT}",
+    "apiVersion": "2024-10-21",
+    "embeddingDeployment": "${PLAYBOOK_EMBEDDING_DEPLOYMENT}",
+    "embeddingModel": "text-embedding-3-small",
+    "dimensions": 1536,
+    "batchSize": 16
   }
 }

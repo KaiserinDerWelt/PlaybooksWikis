@@ -14,6 +14,7 @@
       F7  Build             Invoke-PlaybookBuild
       F8  Diff              Compare-PlaybookManifest
       F9  Preflight         Test-PlaybookPreflight
+      F9a Index             Publish-PlaybookSearchIndex (when search.enabled)
       F10 Deploy            Invoke-PlaybookDeploy
       F11 Report            Write-PlaybookReport (always runs)
 
@@ -27,11 +28,14 @@ Set-StrictMode -Version Latest
 
 $script:StageNames = @(
     'Inventory', 'NormalizeNames', 'NormalizeContent', 'LinksAndAssets',
-    'SecretScan', 'Navigation', 'Build', 'Diff', 'Preflight', 'Deploy'
+    'SecretScan', 'Navigation', 'Build', 'Diff', 'Preflight', 'Index', 'Deploy'
 )
 $script:ManifestFileName = '_manifest.json'
 $script:ArmResource = 'https://management.azure.com/'
 $script:GraphResource = 'https://graph.microsoft.com/'
+$script:SearchResource = 'https://search.azure.com'
+$script:CognitiveResource = 'https://cognitiveservices.azure.com'
+$script:SearchSchemaVersion = 1
 
 foreach ($assembly in 'System.IO.Compression', 'System.IO.Compression.ZipFile') {
     try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { Write-Verbose "Assembly $assembly already available." }
@@ -264,6 +268,21 @@ function Read-PlaybookConfig {
             checkEntraAssignment   = $true
             deployTimeoutMinutes   = 20
         }
+        search     = @{
+            enabled     = $false
+            endpoint    = ''                   # https://<service>.search.windows.net
+            apiVersion  = '2024-07-01'
+            indexPrefix = 'playbooks'
+            chunk       = @{ maxChars = 2000; overlapChars = 300; headingDepth = 3 }
+        }
+        openai     = @{
+            endpoint            = ''           # https://<resource>.openai.azure.com
+            apiVersion          = '2024-10-21'
+            embeddingDeployment = ''
+            embeddingModel      = 'text-embedding-3-small'
+            dimensions          = 1536
+            batchSize           = 16
+        }
     }
     $config = Merge-PlaybookHashtable -Default $defaults -Override $raw
     $config = Expand-PlaybookConfigVariables -Value $config
@@ -295,6 +314,11 @@ function Read-PlaybookConfig {
 
     if ($config.content.frontMatter -notin 'keep', 'strip') { throw "content.frontMatter must be 'keep' or 'strip'." }
     if ($config.secretScan.internalAction -notin 'block', 'warn') { throw "secretScan.internalAction must be 'block' or 'warn'." }
+    if ($config.search.indexPrefix -notmatch '^[a-z0-9][a-z0-9-]{0,100}$') { throw 'search.indexPrefix must be lowercase letters, digits and hyphens, starting with a letter or digit.' }
+    $chunk = $config.search.chunk
+    if ([int]$chunk.maxChars -lt 200 -or [int]$chunk.overlapChars -lt 0 -or [int]$chunk.overlapChars -ge [int]$chunk.maxChars -or [int]$chunk.headingDepth -notin 2..6) {
+        throw 'search.chunk needs maxChars >= 200, 0 <= overlapChars < maxChars, and headingDepth between 2 and 6.'
+    }
 
     $config['configPath'] = $configFile
     return $config
@@ -332,8 +356,18 @@ function Assert-PlaybookAzureConfig {
     foreach ($key in 'subscriptionId', 'resourceGroup', 'appName', 'slot', 'tenantId', 'clientId') {
         if ([string]::IsNullOrWhiteSpace([string]$Config.azure[$key])) { throw "azure.$key is required for the remote stages." }
     }
-    $unresolved = @(foreach ($key in $Config.azure.Keys) {
-            foreach ($v in @($Config.azure[$key])) { if ($v -is [string] -and $v -match '\$\{[A-Za-z_][A-Za-z0-9_]*\}') { "azure.$key ($v)" } }
+    $sections = @('azure')
+    if ($Config.ContainsKey('search') -and $Config.search.enabled) {
+        $sections += 'search', 'openai'
+        foreach ($key in 'search.endpoint', 'openai.endpoint', 'openai.embeddingDeployment') {
+            $section, $name = $key.Split('.')
+            if ([string]::IsNullOrWhiteSpace([string]$Config[$section][$name])) { throw "$key is required when search.enabled is true." }
+        }
+    }
+    $unresolved = @(foreach ($section in $sections) {
+            foreach ($key in $Config[$section].Keys) {
+                foreach ($v in @($Config[$section][$key])) { if ($v -is [string] -and $v -match '\$\{[A-Za-z_][A-Za-z0-9_]*\}') { "$section.$key ($v)" } }
+            }
         })
     if ($unresolved.Count -gt 0) {
         throw "Environment variable(s) not set for: $($unresolved -join ', '). Set them before running remote stages, or use -Offline."
@@ -1033,6 +1067,7 @@ function Invoke-PlaybookBuild {
     }
 
     $manifest = Get-PlaybookContentManifest -DocsPath $Context.Paths.Docs -MkDocsConfigPath $Context.Paths.MkDocsConfig -GeneratorVersion $generatorVersion
+    if ($Config.search.enabled) { $manifest['searchIndex'] = Get-PlaybookSearchIndexName -Config $Config -ContentHash $manifest.contentHash }
     $manifest | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $Context.Paths.Site $script:ManifestFileName) -Encoding utf8NoBOM
     $Context.Manifest = $manifest
 
@@ -1069,7 +1104,9 @@ function Compare-PlaybookManifest {
         FirstDeployment = ($null -eq $Deployed)
         DeployedHash    = if ($Deployed) { $Deployed.contentHash } else { $null }
         CurrentHash     = $Current.contentHash
-        NoChanges       = ($Deployed -and $Deployed.contentHash -eq $Current.contentHash)
+        DeployedIndex   = if ($Deployed -and $Deployed.Contains('searchIndex')) { $Deployed.searchIndex } else { $null }
+        NoChanges       = ($Deployed -and $Deployed.contentHash -eq $Current.contentHash -and
+                           [string]$(if ($Deployed.Contains('searchIndex')) { $Deployed.searchIndex }) -eq [string]$(if ($Current.Contains('searchIndex')) { $Current.searchIndex }))
         Added           = $added.ToArray()
         Changed         = $changed.ToArray()
         Removed         = $removed.ToArray()
@@ -1169,6 +1206,411 @@ function Test-PlaybookPreflight {
 
 #endregion
 
+#region ---------- F9a Index ----------
+
+function Get-PlaybookFrontMatterValues {
+    <#
+        Reads the page metadata the index needs (id, category, severity, attack.techniques) from YAML front matter.
+        Line-based on purpose: the playbook front matter is flat, and the module has no YAML dependency.
+    #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Text)
+    $values = @{ id = $null; category = $null; severity = $null; techniques = @() }
+    $m = [regex]::Match($Text, '\A---\n(?<fm>.*?)\n---[ \t]*(?:\n|\z)', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    if (-not $m.Success) { return $values }
+    foreach ($line in $m.Groups['fm'].Value.Split("`n")) {
+        if ($line -match '^(?<k>id|category|severity):\s*["'']?(?<v>[^"'']*?)["'']?\s*$') { $values[$Matches['k']] = $Matches['v'] }
+        elseif ($line -match '^\s+techniques:\s*\[(?<v>[^\]]*)\]\s*$') {
+            $values.techniques = @($Matches['v'].Split(',') | ForEach-Object { $_.Trim().Trim('"', "'") } | Where-Object { $_ })
+        }
+    }
+    return $values
+}
+
+function ConvertTo-PlaybookAnchor {
+    <# Heading ID as Python-Markdown's toc extension (used by MkDocs) generates it, so citations link to the right section. #>
+    param([Parameter(Mandatory)][AllowEmptyString()][string]$Heading)
+    $text = $Heading -replace '!?\[([^\]]*)\]\([^)]*\)', '$1'      # links and images: keep the text
+    $text = $text -replace '<[^>]+>', '' -replace '[`*]', ''          # inline HTML, code and emphasis markers
+    $text = $text.Normalize([System.Text.NormalizationForm]::FormKD)
+    $text = -join ($text.ToCharArray() | Where-Object { [int]$_ -lt 128 })
+    $text = ($text -replace '[^A-Za-z0-9_\s-]', '').Trim().ToLowerInvariant()
+    return ($text -replace '[-\s]+', '-')
+}
+
+function Get-PlaybookPageUrl {
+    <# Site URL of a page relative to the site root, for use_directory_urls: true. #>
+    param([Parameter(Mandatory)][string]$TargetPath)
+    if ($TargetPath -eq 'index.md') { return '' }
+    if ($TargetPath.EndsWith('/index.md')) { return $TargetPath.Substring(0, $TargetPath.Length - 'index.md'.Length) }
+    return $TargetPath.Substring(0, $TargetPath.Length - 3) + '/'
+}
+
+function Split-PlaybookBlocks {
+    <# Splits section lines into paragraph blocks at blank lines; a fenced code block is never split. #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Lines)
+    $mask = Get-PlaybookFenceMask -Lines $Lines
+    $blocks = [System.Collections.Generic.List[string]]::new()
+    $current = [System.Collections.Generic.List[string]]::new()
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        if (-not $mask[$i] -and $Lines[$i].Trim() -eq '') {
+            if ($current.Count -gt 0) { $blocks.Add(($current -join "`n")); $current.Clear() }
+        }
+        else { $current.Add($Lines[$i]) }
+    }
+    if ($current.Count -gt 0) { $blocks.Add(($current -join "`n")) }
+    return $blocks.ToArray()
+}
+
+function ConvertTo-PlaybookChunks {
+    <#
+        Splits one normalized page into heading-sized chunks for the search index.
+        - Sections start at headings of level 2 to HeadingDepth (outside code fences). Text between the H1 and the
+          first section becomes an overview chunk headed by the page title.
+        - Sections longer than MaxChars are split at paragraph boundaries; each continuation repeats the previous
+          paragraph when it is no longer than OverlapChars. A single paragraph longer than MaxChars is cut at lines.
+        - Sections with no text under the heading are skipped.
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory)][string]$TargetPath,
+        [Parameter(Mandatory)][string]$Title,
+        [int]$MaxChars = 2000,
+        [int]$OverlapChars = 300,
+        [ValidateRange(2, 6)][int]$HeadingDepth = 3
+    )
+    $meta = Get-PlaybookFrontMatterValues -Text $Text
+    $body = [regex]::Replace($Text, '\A---\n.*?\n---[ \t]*(?:\n|\z)', '', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+    $lines = $body.Split("`n")
+    $mask = Get-PlaybookFenceMask -Lines $lines
+    $url = Get-PlaybookPageUrl -TargetPath $TargetPath
+
+    # Walk headings: track the IDs MkDocs will assign (duplicates get _1, _2, ...) and cut sections.
+    $usedIds = @{}
+    $newId = {
+        param([string]$heading)
+        $id = ConvertTo-PlaybookAnchor -Heading $heading
+        if ($usedIds.ContainsKey($id)) {
+            $n = 1
+            while ($usedIds.ContainsKey("$($id)_$n")) { $n++ }
+            $id = "$($id)_$n"
+        }
+        $usedIds[$id] = $true
+        return $id
+    }
+    $sections = [System.Collections.Generic.List[object]]::new()
+    $current = @{ Heading = $Title; Path = @($Title); Anchor = ''; Lines = [System.Collections.Generic.List[string]]::new() }
+    $parents = @{}
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        $h = if ($mask[$i]) { $null } else { [regex]::Match($lines[$i], '^\s{0,3}(?<hashes>#{1,6})\s+(?<t>.+?)\s*#*\s*$') }
+        if ($h -and $h.Success) {
+            $level = $h.Groups['hashes'].Value.Length
+            $heading = $h.Groups['t'].Value
+            $anchor = & $newId $heading
+            if ($level -eq 1) { continue }     # the page title; its text is carried in every chunk's title field
+            if ($level -le $HeadingDepth) {
+                $sections.Add($current)
+                $parents[$level] = $heading
+                foreach ($deeper in @($parents.Keys | Where-Object { $_ -gt $level })) { $parents.Remove($deeper) }
+                $path = @(2..$level | Where-Object { $parents.ContainsKey($_) } | ForEach-Object { $parents[$_] })
+                $current = @{ Heading = $heading; Path = $path; Anchor = $anchor; Lines = [System.Collections.Generic.List[string]]::new() }
+                continue
+            }
+        }
+        $current.Lines.Add($lines[$i])
+    }
+    $sections.Add($current)
+
+    $ordinal = 0
+    foreach ($section in $sections) {
+        $blocks = @(Split-PlaybookBlocks -Lines $section.Lines.ToArray())
+        if ($blocks.Count -eq 0) { continue }
+
+        # Cut blocks longer than MaxChars at line boundaries (a single line longer than that is kept whole).
+        $pieces = [System.Collections.Generic.List[string]]::new()
+        foreach ($block in $blocks) {
+            if ($block.Length -le $MaxChars) { $pieces.Add($block); continue }
+            $buffer = [System.Text.StringBuilder]::new()
+            foreach ($line in $block.Split("`n")) {
+                if ($buffer.Length -gt 0 -and $buffer.Length + 1 + $line.Length -gt $MaxChars) { $pieces.Add($buffer.ToString()); [void]$buffer.Clear() }
+                if ($buffer.Length -gt 0) { [void]$buffer.Append("`n") }
+                [void]$buffer.Append($line)
+            }
+            if ($buffer.Length -gt 0) { $pieces.Add($buffer.ToString()) }
+        }
+
+        # Pack pieces into chunks.
+        $chunkTexts = [System.Collections.Generic.List[string]]::new()
+        $chunk = [System.Collections.Generic.List[string]]::new()
+        $length = 0
+        $previous = $null
+        foreach ($piece in $pieces) {
+            if ($chunk.Count -gt 0 -and $length + 2 + $piece.Length -gt $MaxChars) {
+                $chunkTexts.Add(($chunk -join "`n`n"))
+                $chunk.Clear(); $length = 0
+                if ($previous -and $previous.Length -le $OverlapChars -and $previous.Length + 2 + $piece.Length -le $MaxChars) {
+                    $chunk.Add($previous); $length = $previous.Length
+                }
+            }
+            if ($chunk.Count -gt 0) { $length += 2 }
+            $chunk.Add($piece); $length += $piece.Length
+            $previous = $piece
+        }
+        if ($chunk.Count -gt 0) { $chunkTexts.Add(($chunk -join "`n`n")) }
+
+        $part = 0
+        foreach ($content in $chunkTexts) {
+            $part++
+            $ordinal++
+            [pscustomobject]@{
+                Page        = $TargetPath
+                Url         = $url
+                Anchor      = $section.Anchor
+                Title       = $Title
+                Heading     = $section.Heading
+                HeadingPath = ($section.Path -join ' > ')
+                Part        = $part
+                Ordinal     = $ordinal
+                Content     = $content
+                PlaybookId  = $meta.id
+                Category    = $meta.category
+                Severity    = $meta.severity
+                Techniques  = @($meta.techniques)
+            }
+        }
+    }
+}
+
+function Get-PlaybookSearchFingerprint {
+    <# Everything besides the content that changes the index: schema version, embedding model and chunk settings. #>
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $c = $Config.search.chunk
+    return "schema=$($script:SearchSchemaVersion);model=$($Config.openai.embeddingModel);dimensions=$($Config.openai.dimensions);" +
+        "maxChars=$($c.maxChars);overlapChars=$($c.overlapChars);headingDepth=$($c.headingDepth)"
+}
+
+function Get-PlaybookSearchIndexName {
+    <# One index per release: the same content and settings always map to the same name. #>
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$ContentHash)
+    $hash = Get-PlaybookShortHash -Text "$ContentHash|$(Get-PlaybookSearchFingerprint -Config $Config)" -Length 12
+    return "$($Config.search.indexPrefix)-$hash"
+}
+
+function Get-PlaybookSearchChunks {
+    <# Chunks every published page and adds the index document fields (id, embedding text, chunk hash). #>
+    param([Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Pages, [Parameter(Mandatory)][hashtable]$Config)
+    $c = $Config.search.chunk
+    foreach ($page in $Pages | Sort-Object TargetPath) {
+        foreach ($chunk in ConvertTo-PlaybookChunks -Text $page.Text -TargetPath $page.TargetPath -Title $page.Title `
+                -MaxChars $c.maxChars -OverlapChars $c.overlapChars -HeadingDepth $c.headingDepth) {
+            $embedText = "$($chunk.Title)`n$($chunk.HeadingPath)`n`n$($chunk.Content)"
+            $chunk | Add-Member -NotePropertyName Id -NotePropertyValue (Get-PlaybookShortHash -Text "$($chunk.Page)#$($chunk.Ordinal)" -Length 32)
+            $chunk | Add-Member -NotePropertyName EmbedText -NotePropertyValue $embedText
+            $chunk | Add-Member -NotePropertyName ChunkHash -NotePropertyValue (Get-PlaybookShortHash -Text "$($Config.openai.embeddingModel)|$($Config.openai.dimensions)|$embedText" -Length 64)
+            $chunk
+        }
+    }
+}
+
+function New-PlaybookSearchIndexDefinition {
+    <# Azure AI Search index schema (REST API 2024-07-01). Vectors are retrievable so the next release can reuse them. #>
+    param([Parameter(Mandatory)][string]$Name, [Parameter(Mandatory)][int]$Dimensions)
+    $field = {
+        param($name, $type, [switch]$Key, [switch]$Searchable, [switch]$Filterable, [switch]$Facetable, [string]$Analyzer)
+        $f = [ordered]@{ name = $name; type = $type; key = [bool]$Key; searchable = [bool]$Searchable; filterable = [bool]($Filterable -or $Key)
+            sortable = $false; facetable = [bool]$Facetable; retrievable = $true }
+        if ($Analyzer) { $f.analyzer = $Analyzer }
+        $f
+    }
+    return [ordered]@{
+        name         = $Name
+        fields       = @(
+            & $field 'id' 'Edm.String' -Key
+            & $field 'page' 'Edm.String' -Filterable
+            & $field 'url' 'Edm.String'
+            & $field 'anchor' 'Edm.String'
+            & $field 'title' 'Edm.String' -Searchable -Analyzer 'en.microsoft'
+            & $field 'heading' 'Edm.String' -Searchable -Analyzer 'en.microsoft'
+            & $field 'headingPath' 'Edm.String' -Searchable -Analyzer 'en.microsoft'
+            & $field 'part' 'Edm.Int32' -Filterable
+            & $field 'content' 'Edm.String' -Searchable -Analyzer 'en.microsoft'
+            & $field 'playbookId' 'Edm.String' -Filterable
+            & $field 'category' 'Edm.String' -Filterable -Facetable
+            & $field 'severity' 'Edm.String' -Filterable -Facetable
+            & $field 'attackTechniques' 'Collection(Edm.String)' -Filterable -Facetable
+            & $field 'chunkHash' 'Edm.String' -Filterable
+            [ordered]@{ name = 'contentVector'; type = 'Collection(Edm.Single)'; searchable = $true; retrievable = $true; stored = $true
+                dimensions = $Dimensions; vectorSearchProfile = 'default' }
+        )
+        vectorSearch = [ordered]@{
+            algorithms = @([ordered]@{ name = 'hnsw'; kind = 'hnsw'; hnswParameters = [ordered]@{ metric = 'cosine'; m = 4; efConstruction = 400; efSearch = 500 } })
+            profiles   = @([ordered]@{ name = 'default'; algorithm = 'hnsw' })
+        }
+    }
+}
+
+function Invoke-PlaybookServiceRequest {
+    <#
+        Calls Azure AI Search or Azure OpenAI with an Entra token (key authentication is disabled on both).
+        Retries 429 and 503 responses, honouring Retry-After. Returns @{ StatusCode; Body } with Body parsed from JSON.
+    #>
+    param(
+        [Parameter(Mandatory)][ValidateSet('GET', 'PUT', 'POST', 'DELETE')][string]$Method,
+        [Parameter(Mandatory)][string]$Uri,
+        [Parameter(Mandatory)][string]$TokenResource,
+        $Body,
+        [int]$MaxAttempts = 5
+    )
+    $json = if ($null -ne $Body) { $Body | ConvertTo-Json -Depth 20 -Compress } else { $null }
+    for ($attempt = 1; ; $attempt++) {
+        $headers = @{ Authorization = "Bearer $(Get-PlaybookAccessToken -ResourceUrl $TokenResource)" }
+        $params = @{ Method = $Method; Uri = $Uri; Headers = $headers; SkipHttpErrorCheck = $true; ErrorAction = 'Stop' }
+        if ($json) { $params.Body = [System.Text.Encoding]::UTF8.GetBytes($json); $params.ContentType = 'application/json' }
+        $response = Invoke-WebRequest @params
+        $status = [int]$response.StatusCode
+        if ($status -in 429, 503 -and $attempt -lt $MaxAttempts) {
+            $retryAfter = [string]($response.Headers['Retry-After'] | Select-Object -First 1)
+            $seconds = if ($retryAfter -match '^\d+$') { [Math]::Min([int]$retryAfter, 60) } else { [Math]::Pow(2, $attempt) }
+            Start-Sleep -Seconds $seconds
+            continue
+        }
+        $parsed = if ($response.Content) { try { $response.Content | ConvertFrom-Json -Depth 30 -AsHashtable } catch { $null } } else { $null }
+        return [pscustomobject]@{ StatusCode = $status; Body = $parsed }
+    }
+}
+
+function Invoke-PlaybookSearchRequest {
+    param(
+        [Parameter(Mandatory)][hashtable]$Search,
+        [Parameter(Mandatory)][string]$Method,
+        [Parameter(Mandatory)][string]$Path,
+        $Body,
+        [int[]]$Allow = @()
+    )
+    $uri = "$($Search.endpoint.TrimEnd('/'))$Path$(if ($Path.Contains('?')) { '&' } else { '?' })api-version=$($Search.apiVersion)"
+    $r = Invoke-PlaybookServiceRequest -Method $Method -Uri $uri -TokenResource $script:SearchResource -Body $Body
+    if ($r.StatusCode -ge 400 -and $r.StatusCode -notin $Allow) {
+        $detail = if ($r.Body -and $r.Body.error) { $r.Body.error.message } else { '' }
+        throw "Search $Method $Path returned HTTP $($r.StatusCode). $detail"
+    }
+    return $r
+}
+
+function Invoke-PlaybookEmbedding {
+    <# Embeds a batch of texts with the Azure OpenAI deployment. Returns one float array per input, in input order. #>
+    param([Parameter(Mandatory)][hashtable]$OpenAI, [Parameter(Mandatory)][string[]]$Inputs)
+    $uri = "$($OpenAI.endpoint.TrimEnd('/'))/openai/deployments/$($OpenAI.embeddingDeployment)/embeddings?api-version=$($OpenAI.apiVersion)"
+    $body = [ordered]@{ input = $Inputs }
+    if ($OpenAI.embeddingModel -ne 'text-embedding-ada-002') { $body.dimensions = [int]$OpenAI.dimensions }
+    $r = Invoke-PlaybookServiceRequest -Method POST -Uri $uri -TokenResource $script:CognitiveResource -Body $body
+    if ($r.StatusCode -ge 400) {
+        $detail = if ($r.Body -and $r.Body.error) { $r.Body.error.message } else { '' }
+        throw "Embedding request returned HTTP $($r.StatusCode). $detail"
+    }
+    $vectors = @($r.Body.data | Sort-Object { [int]$_.index } | ForEach-Object { , [double[]]$_.embedding })
+    if ($vectors.Count -ne $Inputs.Count) { throw "Embedding response has $($vectors.Count) vectors for $($Inputs.Count) inputs." }
+    return , $vectors
+}
+
+function Get-PlaybookCachedVectors {
+    <# Reads vectors for known chunk hashes from an existing index, so unchanged chunks are not embedded again. #>
+    param([Parameter(Mandatory)][hashtable]$Search, [Parameter(Mandatory)][string]$IndexName, [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Hashes)
+    $cache = @{}
+    $unique = @($Hashes | Select-Object -Unique)
+    for ($i = 0; $i -lt $unique.Count; $i += 200) {
+        $batch = $unique[$i..([Math]::Min($i + 199, $unique.Count - 1))]
+        $body = @{ search = '*'; filter = "search.in(chunkHash, '$($batch -join ',')', ',')"; select = 'chunkHash,contentVector'; top = 1000 }
+        $r = Invoke-PlaybookSearchRequest -Search $Search -Method POST -Path "/indexes/$IndexName/docs/search" -Body $body
+        foreach ($doc in @($r.Body.value)) {
+            if ($doc.contentVector -and -not $cache.ContainsKey($doc.chunkHash)) { $cache[$doc.chunkHash] = [double[]]$doc.contentVector }
+        }
+    }
+    return $cache
+}
+
+function Publish-PlaybookSearchIndex {
+    <#
+        Builds the release's index: (re)creates it, reuses vectors of unchanged chunks from the live index,
+        embeds the rest, uploads every chunk and waits until the document count matches.
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Config,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Chunks,
+        [Parameter(Mandatory)][string]$IndexName,
+        [string]$LiveIndexName
+    )
+    $search = $Config.search
+    $openai = $Config.openai
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+
+    $existing = Invoke-PlaybookSearchRequest -Search $search -Method GET -Path "/indexes/$IndexName" -Allow 404
+    if ($existing.StatusCode -ne 404) {
+        if ($IndexName -eq $LiveIndexName) { throw "Index '$IndexName' is the live index; it will not be rebuilt in place." }
+        $null = Invoke-PlaybookSearchRequest -Search $search -Method DELETE -Path "/indexes/$IndexName"
+    }
+    $definition = New-PlaybookSearchIndexDefinition -Name $IndexName -Dimensions ([int]$openai.dimensions)
+    $null = Invoke-PlaybookSearchRequest -Search $search -Method PUT -Path "/indexes/$IndexName" -Body $definition
+
+    $cache = @{}
+    $liveFound = $false
+    if ($LiveIndexName) {
+        $live = Invoke-PlaybookSearchRequest -Search $search -Method GET -Path "/indexes/$LiveIndexName" -Allow 404
+        if ($live.StatusCode -ne 404) {
+            $liveFound = $true
+            $cache = Get-PlaybookCachedVectors -Search $search -IndexName $LiveIndexName -Hashes @($Chunks.ChunkHash)
+        }
+    }
+
+    $vectors = @{}
+    foreach ($h in $cache.Keys) { $vectors[$h] = $cache[$h] }
+    $toEmbed = @($Chunks | Where-Object { -not $vectors.ContainsKey($_.ChunkHash) } | Sort-Object ChunkHash -Unique)
+    $batchSize = [int]$openai.batchSize
+    for ($i = 0; $i -lt $toEmbed.Count; $i += $batchSize) {
+        $batch = @($toEmbed[$i..([Math]::Min($i + $batchSize - 1, $toEmbed.Count - 1))])
+        $result = Invoke-PlaybookEmbedding -OpenAI $openai -Inputs @($batch.EmbedText)
+        for ($j = 0; $j -lt $batch.Count; $j++) { $vectors[$batch[$j].ChunkHash] = $result[$j] }
+    }
+
+    $documents = foreach ($c in $Chunks) {
+        [ordered]@{
+            '@search.action' = 'upload'
+            id = $c.Id; page = $c.Page; url = $c.Url; anchor = $c.Anchor; title = $c.Title; heading = $c.Heading
+            headingPath = $c.HeadingPath; part = $c.Part; content = $c.Content; playbookId = $c.PlaybookId
+            category = $c.Category; severity = $c.Severity; attackTechniques = @($c.Techniques); chunkHash = $c.ChunkHash
+            contentVector = $vectors[$c.ChunkHash]
+        }
+    }
+    $documents = @($documents)
+    for ($i = 0; $i -lt $documents.Count; $i += 500) {
+        $batch = @($documents[$i..([Math]::Min($i + 499, $documents.Count - 1))])
+        $r = Invoke-PlaybookSearchRequest -Search $search -Method POST -Path "/indexes/$IndexName/docs/index" -Body @{ value = $batch } -Allow 207
+        $failed = @($r.Body.value | Where-Object { -not $_.status })
+        if ($failed.Count -gt 0) { throw "$($failed.Count) document(s) failed to upload to '$IndexName', first: $($failed[0].key) $($failed[0].errorMessage)" }
+    }
+
+    # Uploads become searchable after a short delay; wait for the count so F9b and the swap see the full index.
+    $count = -1
+    for ($wait = 0; $wait -lt 30; $wait++) {
+        $count = [int](Invoke-PlaybookSearchRequest -Search $search -Method GET -Path "/indexes/$IndexName/docs/`$count").Body
+        if ($count -eq $documents.Count) { break }
+        Start-Sleep -Seconds 2
+    }
+    if ($count -ne $documents.Count) { throw "Index '$IndexName' reports $count documents after upload; expected $($documents.Count)." }
+
+    return [ordered]@{
+        Status        = 'Built'
+        IndexName     = $IndexName
+        LiveIndexName = $LiveIndexName
+        LiveIndexUsed = $liveFound
+        Pages         = @($Chunks.Page | Select-Object -Unique).Count
+        Chunks        = $documents.Count
+        Embedded      = $toEmbed.Count
+        Reused        = @($Chunks | Where-Object { $cache.ContainsKey($_.ChunkHash) }).Count
+        Seconds       = [Math]::Round($timer.Elapsed.TotalSeconds, 1)
+    }
+}
+
+#endregion
+
 #region ---------- F10 Deploy ----------
 
 function Invoke-PlaybookZipDeploy {
@@ -1260,6 +1702,8 @@ function Write-PlaybookReport {
             }
         } else { $null }
         preflight   = $Context.Preflight
+        searchIndex = if ($Context.Manifest -and $Context.Manifest.Contains('searchIndex')) { $Context.Manifest.searchIndex } else { $null }
+        index       = $Context.Index
         deployment  = $Context.Deployment
         errors      = $Context.Errors
         warnings    = $Context.Warnings
@@ -1297,6 +1741,13 @@ function Write-PlaybookReport {
         $md.Add('')
         foreach ($f in $blocking | Select-Object -First 100) { $md.Add("- ``$($f.Path)``:$($f.Line) $($f.Rule) ($($f.Action)) $($f.Preview) fingerprint ``$($f.Fingerprint)``") }
     }
+    if ($Context.Index -and $Context.Index.Status -eq 'Built') {
+        $i = $Context.Index
+        $md.Add('')
+        $md.Add('## Search index')
+        $md.Add('')
+        $md.Add("Index ``$($i.IndexName)``: $($i.Chunks) chunks from $($i.Pages) pages, $($i.Embedded) embedded, $($i.Reused) reused from ``$($i.LiveIndexName)``, $($i.Seconds) s.")
+    }
     if ($Context.Preflight) {
         $md.Add('')
         $md.Add('## Pre-flight')
@@ -1332,7 +1783,7 @@ function Publish-PlaybookSite {
     [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
     param(
         [Parameter(Mandatory)][string]$ConfigPath,
-        [ValidateSet('Inventory', 'NormalizeNames', 'NormalizeContent', 'LinksAndAssets', 'SecretScan', 'Navigation', 'Build', 'Diff', 'Preflight', 'Deploy')]
+        [ValidateSet('Inventory', 'NormalizeNames', 'NormalizeContent', 'LinksAndAssets', 'SecretScan', 'Navigation', 'Build', 'Diff', 'Preflight', 'Index', 'Deploy')]
         [string]$StopAfter = 'Deploy',
         [switch]$Offline,
         [switch]$Force,
@@ -1367,6 +1818,7 @@ function Publish-PlaybookSite {
         Build        = $null
         Diff         = $null
         Preflight    = $null
+        Index        = $null
         Deployment   = $null
     }
 
@@ -1494,6 +1946,24 @@ function Publish-PlaybookSite {
                     $ctx.Preflight = @(Test-PlaybookPreflight -Config $config)
                     foreach ($c in $ctx.Preflight | Where-Object { -not $_.Passed }) {
                         Add-PlaybookIssue -Context $ctx -Level Error -Stage $stage -Code 'PreflightFailed' -Message "$($c.Check). $($c.Detail)"
+                    }
+                }
+                'Index' {
+                    if (-not $config.search.enabled) {
+                        Write-Host '  search.enabled is false: skipped.'
+                        $ctx.Index = [ordered]@{ Status = 'Disabled' }
+                        break
+                    }
+                    if ($ctx.Diff.NoChanges -and -not $Force) {
+                        Write-Host '  Content and index settings match production: nothing to index.'
+                        $ctx.Index = [ordered]@{ Status = 'Skipped'; Reason = 'NoChanges'; IndexName = $ctx.Manifest.searchIndex }
+                        break
+                    }
+                    $chunks = @(Get-PlaybookSearchChunks -Pages $ctx.Pages.ToArray() -Config $config)
+                    Write-Host "  $($chunks.Count) chunks from $($ctx.Pages.Count) pages; target index $($ctx.Manifest.searchIndex), live index $(if ($ctx.Diff.DeployedIndex) { $ctx.Diff.DeployedIndex } else { '(none)' })"
+                    if ($PSCmdlet.ShouldProcess("$($config.search.endpoint) index $($ctx.Manifest.searchIndex)", 'Build search index')) {
+                        $ctx.Index = Publish-PlaybookSearchIndex -Config $config -Chunks $chunks -IndexName $ctx.Manifest.searchIndex -LiveIndexName $ctx.Diff.DeployedIndex
+                        Write-Host "  $($ctx.Index.Chunks) documents: $($ctx.Index.Embedded) embedded, $($ctx.Index.Reused) reused from the live index"
                     }
                 }
                 'Deploy' {

@@ -49,6 +49,7 @@ cannot reach that endpoint, so the pipeline runs on a self-hosted agent inside t
 | F7 Build | Runs `mkdocs build --strict`. Writes `_manifest.json` (per-page hashes and an overall content hash) and `site.zip`. | Any MkDocs warning or non-zero exit |
 | F8 Diff | Reads the production manifest through Kudu and classifies pages as added, changed, removed or unchanged. | — (no change ends the run without deploying) |
 | F9 Preflight | Read-only configuration checks, listed in 3.2. | Any failed check |
+| F9a Index | Splits pages into heading-level chunks, embeds new or changed chunks with Azure OpenAI, and builds the release's Azure AI Search index. Runs when `search.enabled` is true; details in 3.5. | Any request or upload error; document count not matching after upload |
 | F10 Deploy | Deploys to the staging slot, verifies the slot, swaps to production, verifies production. | Any failed check. Production is not modified before the swap. |
 | F11 Report | Writes `report.json` and `report.md`. Runs on success and on failure. | — |
 
@@ -87,10 +88,41 @@ release back from the staging slot.
 | `-Offline` | F1–F7 | None |
 | `-WhatIf` | F1–F8 | Read only |
 | `-StopAfter <stage>` | F1 through the named stage | Required from F8 onward |
-| Default | F1–F10 | Required |
-| `-Force` | F1–F10, deploying even if unchanged | Required |
+| Default | F1–F10, including F9a | Required |
+| `-Force` | F1–F10, indexing and deploying even if unchanged | Required |
 
 F11 runs in every mode.
+
+### 3.5 Search indexing (F9a)
+
+**Index per release.** F7 names the release's index `<indexPrefix>-<hash>`, where the hash covers the
+content hash plus the settings that change the index (schema version, embedding model and dimensions,
+chunk settings). The name is written to `_manifest.json` as `searchIndex`. The production manifest
+therefore identifies the live index, and the staging slot's manifest identifies the rollback index. F8
+treats a different index name as a change, so changing the embedding model or chunk settings triggers a
+new release even if the content is unchanged.
+
+**Chunking.** Each published page is split at H2 and H3 headings (`search.chunk.headingDepth`). Text
+before the first H2 becomes an overview chunk. Sections longer than `maxChars` (default 2,000 characters)
+are split at paragraph boundaries; each continuation repeats the previous paragraph if it is no longer
+than `overlapChars` (default 300). Code fences are never split. Empty sections are skipped. Each chunk
+records the page, its URL, and the heading anchor as MkDocs generates it, so citations link to the exact
+section. Playbook ID, category, severity and ATT&CK techniques come from the page's front matter.
+
+**Embedding reuse.** Each chunk has a hash of the embedding model, dimensions and the embedded text (title,
+heading path, content). F9a reads vectors for matching hashes from the live index and embeds only chunks
+without a match, in batches of `openai.batchSize`. Unchanged text in a changed page is also reused.
+
+**Build steps.** Delete the release index if a previous attempt left it, create it, embed, upload in
+batches of 500, then wait until the index reports the expected document count. F9a refuses to rebuild the
+live index in place.
+
+**Index schema** (REST API 2024-07-01): `id` (key), `page`, `url`, `anchor`, `title`, `heading`,
+`headingPath`, `part`, `content`, `playbookId`, `category`, `severity`, `attackTechniques`, `chunkHash`
+and `contentVector`. Text fields use the `en.microsoft` analyzer. The vector field uses HNSW with cosine
+similarity and is retrievable, so the next release can reuse it.
+
+**Authentication.** Entra tokens for both services; key authentication stays disabled.
 
 ## 4. Question-answering agent (phase 1, not implemented)
 
@@ -113,8 +145,8 @@ or modify anything.
 
 | Component | Service | Configuration |
 | --- | --- | --- |
-| Model | Azure OpenAI, one chat and one embedding deployment | Private endpoint; public access and key authentication disabled. The agent API's managed identity has *Cognitive Services OpenAI User*. |
-| Search | Azure AI Search, Basic tier or higher | Private endpoint; key authentication disabled. Pipeline identity: *Search Index Data Contributor*. Agent API: *Search Index Data Reader*. |
+| Model | Azure OpenAI in Central US, one chat and one embedding deployment (`text-embedding-3-small` by default, 1,536 dimensions) | Private endpoint; public access and key authentication disabled. *Cognitive Services OpenAI User* for the agent API's managed identity and for the pipeline identity, which embeds chunks in F9a. |
+| Search | Azure AI Search, Basic tier or higher | Private endpoint; key authentication disabled. Pipeline identity: *Search Service Contributor* (create and delete indexes) and *Search Index Data Contributor* (read and write documents). Agent API: *Search Index Data Reader*. |
 | Agent API | Second App Service app on the same plan | Same Entra app and assignment as the site. Private endpoint inbound, VNet integration outbound. |
 
 ### 4.3 Controls
@@ -129,7 +161,7 @@ or modify anything.
 
 ### 4.4 Pipeline additions
 
-F9a Index runs after F9 and writes changed pages to a staging search index, reusing the F8 diff. F9b
+F9a Index (implemented, see 3.5) builds the release's search index after F9. F9b
 Evaluate runs a fixed question set through the agent API against that index. F10 switches the agent to
 the new index immediately after the site swap; the two switches are a few seconds apart.
 
@@ -163,7 +195,11 @@ security review. It starts only after phase 1 passes its evaluation gate.
   preinstalled on the agent image. MkDocs is pinned below 2.0, which removes the plugin and theme
   support Material depends on.
 - Pipeline identity using workload identity federation, with *Website Contributor* on the web app,
-  *Reader* on the resource group, and Microsoft Graph *Application.Read.All* for check 10.
+  *Reader* on the resource group, and Microsoft Graph *Application.Read.All* for check 10. For F9a,
+  also *Search Service Contributor* and *Search Index Data Contributor* on the search service, and
+  *Cognitive Services OpenAI User* on the Azure OpenAI resource.
+- The `privatelink.search.windows.net` and `privatelink.openai.azure.com` private DNS zones linked to the
+  agent's network, for F9a.
 - Entra ID P1 or higher, required for group-based application assignment.
 
 ## 7. Known limitations
@@ -173,6 +209,10 @@ security review. It starts only after phase 1 passes its evaluation gate.
 - Heading anchors follow MkDocs IDs, which can differ from GitHub or Azure DevOps. With
   `build.validateAnchors` set to `warn`, a mismatched anchor fails the strict build.
 - Site search runs in the browser. The index size at 5,000 pages has not been measured.
+- Old search indexes are not deleted yet. Each release adds one; removing indexes other than the live and
+  rollback ones belongs to F10, which does not yet switch the agent to the new index either.
+- F9 does not yet check the search and Azure OpenAI resources (public access, key authentication).
+- Availability and quota of the embedding model in Central US have not been verified.
 - The site swap and the agent index switch are not atomic.
 - The Azure stages (F8–F10) and `Invoke-PlaybookRollback` have not been exercised against a live
   environment.
