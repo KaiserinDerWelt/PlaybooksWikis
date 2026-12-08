@@ -155,13 +155,17 @@ warning, and only `top3Recall` gates the run. A metric whose question group is e
 The report records each metric and, per question, the ID, group, retrieval rank, agent HTTP status, the
 grading flags and the latency. It does not record question or answer text.
 
-## 4. Question-answering agent (phase 1, not implemented)
+## 4. Question-answering agent (phase 1)
 
 ![Agent architecture](images/agent-architecture.png)
 
 An analyst asks a question in natural language. The agent retrieves the relevant playbook sections,
 answers from them, and cites page and heading. The agent is advisory: it cannot deploy, approve, block
 or modify anything.
+
+The agent API is implemented in [`agent/`](../agent/README.md) and not yet deployed. The diagram predates
+two details: F9b also sends its questions to the agent API, and F9a builds a new index per release rather
+than updating one in place.
 
 ### 4.1 Tools
 
@@ -327,10 +331,10 @@ security review. It starts only after phase 1 passes its evaluation gate.
   rollback ones belongs to F10, which does not yet switch the agent to the new index either.
 - F9 does not yet check the search and Azure OpenAI resources (public access, key authentication).
 - Availability and quota of the embedding model in Central US have not been verified.
-- F9b evaluates retrieval only until the agent API exists. A keyword-only estimate over the sample set
+- F9b evaluates retrieval only until the agent API is deployed and `evaluation.agentEndpoint` is set. A keyword-only estimate over the sample set
   finds the expected page in the top 3 for 41 of 45 covered questions (0.911), just above the 0.9
   threshold; the hybrid query has not been measured against a real index.
-- The agent API is not yet deployed by the pipeline, and F10 does not yet update `Agent__LiveIndexName`
+- The pipeline does not yet build, test or deploy the agent API, and F10 does not yet update `Agent__LiveIndexName`
   after the site swap. The site's chat panel is not built.
 - The rate limit is kept in memory per app instance; with several instances, each enforces its own limit.
 - The site swap and the agent index switch are not atomic.

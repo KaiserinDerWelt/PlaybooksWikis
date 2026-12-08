@@ -1,8 +1,12 @@
 # PlaybooksWikis
 
 A pipeline that publishes Markdown incident-response playbooks as a private static site on Azure App
-Service, restricted to members of a SOC group connecting from Azure Virtual Desktop. A second phase adds
-a retrieval agent that answers analyst questions from the playbooks and cites the section it used.
+Service, restricted to members of a SOC group connecting from Azure Virtual Desktop. Phase 1 adds a
+question-answering agent that answers analyst questions from the playbooks and cites the section it used.
+Phase 2 (roadmap) suggests playbooks for Microsoft Sentinel incidents.
+
+Two kinds of "agent" appear in this repository: the **pipeline agent** is the self-hosted Azure Pipelines
+machine that runs the publishing module, and the **agent API** is the question-answering service.
 
 This repository is a reference implementation. Nothing in it is deployed and no pipeline runs from it.
 Content under `samples/` is fictional and must not be used as operational guidance.
@@ -18,7 +22,7 @@ Content under `samples/` is fictional and must not be used as operational guidan
 | `config/playbooksite.config.json` | Sample configuration. Azure values are `${VAR}` placeholders resolved from the environment. |
 | `config/negative-*.config.json` | Configurations for the failing test cases in `samples/negative/`. |
 | `pipelines/publish-playbooks.yml` | Azure Pipelines definition: offline validation on pull requests, deployment from `main`. Reference only. |
-| `agent/` | Agent API: ASP.NET Core on .NET 10 (`src/PlaybookAgent`) and its xUnit tests (`tests/PlaybookAgent.Tests`). |
+| `agent/` | Agent API: ASP.NET Core on .NET 10 and its xUnit tests. See [agent/README.md](agent/README.md). |
 | `samples/playbooks/` | 50 fictional playbooks in 10 categories, mapped to MITRE ATT&CK and structured on the NIST SP 800-61 lifecycle. |
 | `samples/eval/` | Evaluation set for the agent: 60 questions in `golden-questions.jsonl`. |
 | `samples/negative/` | Inputs that must stop a run: planted secrets and a name collision. |
@@ -54,7 +58,7 @@ Stage details and the checks performed by F9 are in [docs/architecture.md](docs/
 - Pester 5.5 or later
 - Python 3 with the packages in `requirements.txt` (MkDocs 1.6, Material for MkDocs 9.7)
 - For stages F8 to F10 only: Az.Accounts and Az.Websites, and an authenticated Azure context
-- For F9a: an Azure AI Search service and an Azure OpenAI embedding deployment, reachable from the agent
+- For F9a: an Azure AI Search service and an Azure OpenAI embedding deployment, reachable from the pipeline agent
 - For the agent API: .NET 10 SDK
 
 ## Usage
@@ -120,7 +124,7 @@ are allowed for offline runs; the Azure stages refuse to start while any remain.
 interpret it as the identity of the calling process.
 
 The `evaluation` section sets the evaluation set path, the agent API endpoint and token audience (empty until
-the agent API exists), and the gate thresholds.
+the agent API is deployed), and the gate thresholds.
 
 Secret-scan findings can be suppressed individually by adding their fingerprint (shown in the report)
 to `secretScan.allowlist`, after review confirms a false positive.
@@ -131,11 +135,12 @@ to `secretScan.allowlist`, after review confirms a false positive.
 | --- | --- |
 | Module, stages F1 to F11 | Implemented; not yet run against Azure |
 | Pester tests | Implemented; 71 tests passing |
-| Agent API | Implemented; 32 xUnit tests passing; not yet deployed |
+| Agent API | Implemented; 32 xUnit tests passing; not yet built or deployed by the pipeline |
+| Agent index switch and index clean-up (F10), site chat panel | Not started |
 | Architecture and task definition | Written |
 | Sample playbooks (50) and evaluation set (60 questions) | Complete; the sample set builds offline with no errors |
 | Search indexing (F9a) | Implemented; not yet run against Azure |
-| Evaluation gate (F9b) | Implemented; gates retrieval only until the agent API exists; not yet run against Azure |
+| Evaluation gate (F9b) | Implemented; gates retrieval only until `evaluation.agentEndpoint` is set; not yet run against Azure |
 | Bicep templates for the resource group | Not started |
 | Microsoft Sentinel triage (phase 2) | Not started |
 
