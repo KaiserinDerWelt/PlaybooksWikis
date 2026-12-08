@@ -18,6 +18,7 @@ Content under `samples/` is fictional and must not be used as operational guidan
 | `config/playbooksite.config.json` | Sample configuration. Azure values are `${VAR}` placeholders resolved from the environment. |
 | `config/negative-*.config.json` | Configurations for the failing test cases in `samples/negative/`. |
 | `pipelines/publish-playbooks.yml` | Azure Pipelines definition: offline validation on pull requests, deployment from `main`. Reference only. |
+| `agent/` | Agent API: ASP.NET Core on .NET 10 (`src/PlaybookAgent`) and its xUnit tests (`tests/PlaybookAgent.Tests`). |
 | `samples/playbooks/` | 50 fictional playbooks in 10 categories, mapped to MITRE ATT&CK and structured on the NIST SP 800-61 lifecycle. |
 | `samples/eval/` | Evaluation set for the agent: 60 questions in `golden-questions.jsonl`. |
 | `samples/negative/` | Inputs that must stop a run: planted secrets and a name collision. |
@@ -41,6 +42,7 @@ the run before deployment (fail-closed). A report is written on every run, inclu
 | F8 Diff | Compare the manifest with the one in production |
 | F9 Preflight | Read-only verification of network, authentication and Entra assignment settings |
 | F9a Index | Chunk pages by heading, embed new or changed chunks, build the release's Azure AI Search index |
+| F9b Evaluate | Run the evaluation set against the new index (and the agent API, once configured); fail below any threshold |
 | F10 Deploy | Zip deploy to the staging slot, smoke test, slot swap, production smoke test |
 | F11 Report | `report.json` and `report.md`; never contains page content or secret values |
 
@@ -53,6 +55,7 @@ Stage details and the checks performed by F9 are in [docs/architecture.md](docs/
 - Python 3 with the packages in `requirements.txt` (MkDocs 1.6, Material for MkDocs 9.7)
 - For stages F8 to F10 only: Az.Accounts and Az.Websites, and an authenticated Azure context
 - For F9a: an Azure AI Search service and an Azure OpenAI embedding deployment, reachable from the agent
+- For the agent API: .NET 10 SDK
 
 ## Usage
 
@@ -63,6 +66,12 @@ Invoke-Pester ./tests
 ```
 
 Integration tests that need a site build are skipped if `python -m mkdocs` is unavailable.
+
+Run the agent API tests:
+
+```shell
+dotnet test agent/PlaybookAgent.sln
+```
 
 Run stages F1 to F7 locally, without Azure access:
 
@@ -81,7 +90,7 @@ Other run modes:
 | --- | --- |
 | `Publish-PlaybookSite -ConfigPath <path> -WhatIf` | Runs F1 to F8 and reports what would be deployed |
 | `Publish-PlaybookSite -ConfigPath <path> -StopAfter <stage>` | Stops after the named stage |
-| `Publish-PlaybookSite -ConfigPath <path>` | Full run, including indexing; skips indexing and deployment if content and index settings match production |
+| `Publish-PlaybookSite -ConfigPath <path>` | Full run, including indexing and evaluation; skips them and deployment if content and index settings match production |
 | `Publish-PlaybookSite -ConfigPath <path> -Force` | Full run; deploys even if the content is unchanged |
 | `Invoke-PlaybookRollback -ConfigPath <path>` | Swaps the staging slot (previous release) back into production |
 
@@ -110,6 +119,9 @@ are allowed for offline runs; the Azure stages refuse to start while any remain.
 `AZURE_CLIENT_ID` is not used for the App Service authentication app because Azure Identity libraries
 interpret it as the identity of the calling process.
 
+The `evaluation` section sets the evaluation set path, the agent API endpoint and token audience (empty until
+the agent API exists), and the gate thresholds.
+
 Secret-scan findings can be suppressed individually by adding their fingerprint (shown in the report)
 to `secretScan.allowlist`, after review confirms a false positive.
 
@@ -118,11 +130,12 @@ to `secretScan.allowlist`, after review confirms a false positive.
 | Item | State |
 | --- | --- |
 | Module, stages F1 to F11 | Implemented; not yet run against Azure |
-| Pester tests | Implemented; 58 tests passing |
+| Pester tests | Implemented; 71 tests passing |
+| Agent API | Implemented; 32 xUnit tests passing; not yet deployed |
 | Architecture and task definition | Written |
 | Sample playbooks (50) and evaluation set (60 questions) | Complete; the sample set builds offline with no errors |
 | Search indexing (F9a) | Implemented; not yet run against Azure |
-| Evaluation gate (F9b), agent API | Not started |
+| Evaluation gate (F9b) | Implemented; gates retrieval only until the agent API exists; not yet run against Azure |
 | Bicep templates for the resource group | Not started |
 | Microsoft Sentinel triage (phase 2) | Not started |
 

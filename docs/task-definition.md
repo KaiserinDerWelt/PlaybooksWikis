@@ -49,6 +49,8 @@ Three factors make this more than a file copy:
 | 2026-11-23 | The public repository contains structure, code and documentation only. Nothing is deployed and no pipeline runs from it. Configuration holds environment-variable names, never identifiers. Standard Azure names (`AZURE_SUBSCRIPTION_ID`, `AZURE_TENANT_ID`, `AZURE_RESOURCE_GROUP`) are used where they exist; project-specific values use the `PLAYBOOK_` prefix. |
 | 2026-11-23 | Agent platform: Azure OpenAI for the model, Azure AI Search for retrieval, a second App Service app for the agent API. |
 | 2026-12-07 | Azure OpenAI region: Central US. |
+| 2026-12-07 | Agent API runtime: .NET 10 (LTS) on the site's existing Windows App Service plan. Python was ruled out because Windows App Service does not support it, and a separate Linux plan would add cost. |
+| 2026-12-07 | F9b evaluates answers by calling the agent API with the pipeline's identity, which is assigned an application app role on the Entra app. Chosen for stability: the gate tests the same code and access path analysts use. |
 
 ## 4. Access requirements
 
@@ -118,9 +120,9 @@ Stage behaviour as implemented is described in [architecture.md §3](architectur
 | F8 | Diff | Compare with the deployed manifest; stop if nothing changed | Implemented |
 | F9 | Preflight | Verify subscription, tenant, private networking, authentication settings and Entra assignment | Implemented |
 | F9a | Index | Chunk pages by heading, embed new or changed chunks, build one index per release; removed pages are absent from the new index | Implemented; not yet run against Azure |
-| F9b | Evaluate | Run the evaluation set against the staging index; fail below any threshold | Not started |
+| F9b | Evaluate | Run the evaluation set against the staging index; fail below any threshold | Implemented; retrieval only until the agent API exists; not yet run against Azure |
 | F10 | Deploy | Deploy to the staging slot, verify, swap, verify; switch the agent to the new index | Implemented except the index switch |
-| F11 | Report | JSON and Markdown: counts, rejections, diff, evaluation scores, commit, pipeline run, duration | Implemented except evaluation scores |
+| F11 | Report | JSON and Markdown: counts, rejections, diff, evaluation scores, commit, pipeline run, duration | Implemented |
 
 F9a, F9b and the agent API make up phase 1. The agent design is described in
 [architecture.md §4](architecture.md#4-question-answering-agent-phase-1-not-implemented).
@@ -254,13 +256,13 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 
 | # | Deliverable | State |
 | --- | --- | --- |
-| 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11 and F9a implemented; F9b not started |
+| 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11, F9a and F9b implemented; not yet run against Azure |
 | 2 | Azure Pipelines definition | Written (reference only) |
 | 3 | Bicep for the SOC resource group: plan, app, slot, private endpoint, NSG, DNS link, agent, search, model, policy assignment | Not started |
-| 4 | Pester test suite | Implemented (58 tests) |
+| 4 | Pester test suite | Implemented (71 tests) |
 | 5 | Setup runbook: Entra app and assignment, peering, RBAC, first deployment | Not started |
 | 6 | Report from the first `-WhatIf` run against the sample playbooks | Not started |
 | 7 | Evidence for acceptance criteria 4–9 and 14 | Not started |
-| 8 | Agent API with four tools and the site chat panel | Not started |
+| 8 | Agent API with four tools and the site chat panel | Agent API implemented (32 tests); chat panel not started; not yet deployed |
 | 9 | 50 fictional playbooks in `samples/playbooks/` | Complete |
-| 10 | Evaluation set (60 questions) and baseline report | Question set complete; baseline report pending F9b |
+| 10 | Evaluation set (60 questions) and baseline report | Question set complete; baseline report needs a run against Azure |
