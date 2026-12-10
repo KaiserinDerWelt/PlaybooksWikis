@@ -15,6 +15,14 @@ public class ApiTests
         ScriptedModel.Final("""{"answer":"Reset the password and revoke sessions.","refused":false,"citations":[{"page":"account-compromise/mfa-fatigue.md","heading":"Containment"}]}"""));
 
     [Fact]
+    public async Task Health_reports_the_live_index()
+    {
+        using var factory = new AgentFactory(AnsweringModel(), new FakeSearch(Containment));
+        var body = await factory.ClientFor(AgentFactory.PipelineId).GetStringAsync("/api/health");
+        Assert.Equal("""{"status":"ok","index":"playbooks-live"}""", body);
+    }
+
+    [Fact]
     public async Task Request_without_an_authenticated_principal_is_rejected()
     {
         using var factory = new AgentFactory(AnsweringModel(), new FakeSearch(Containment));

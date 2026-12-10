@@ -41,7 +41,8 @@ builder.Services.AddRateLimiter(limiter =>
 var app = builder.Build();
 app.UseRateLimiter();
 
-app.MapGet("/api/health", () => Results.Ok(new { status = "ok" }));
+// The pipeline polls this after it changes Agent__LiveIndexName (F10) to confirm the restarted app serves the new index.
+app.MapGet("/api/health", (IOptions<AgentOptions> options) => Results.Ok(new { status = "ok", index = options.Value.LiveIndexName }));
 
 app.MapPost("/api/ask", async (AskRequest request, HttpRequest http, PlaybookAgentService agent, IOptions<AgentOptions> options,
     ILogger<PlaybookAgentService> logger, CancellationToken cancellationToken) =>

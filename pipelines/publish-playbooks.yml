@@ -3,7 +3,9 @@
 #
 # SOC playbook site: validate on every PR, deploy from main after approval.
 # Requirements (see README): self-hosted pool inside the SOC VNet, workload-identity-federation
-# service connection scoped to rg-soc-playbooks, environment with an approval check.
+# service connection scoped to rg-soc-playbooks, environment with an approval check and an exclusive
+# lock (runs must not overlap: F10 deletes release indexes that a concurrent run could still be evaluating).
+# The agent API has its own pipeline (agent-api.yml); changes under agent/ do not trigger this one.
 
 trigger:
   branches:

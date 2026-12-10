@@ -4,7 +4,7 @@
 | --- | --- |
 | Owner | KaiserinDerWelt |
 | Created | 2026-11-23 |
-| Status | Content pipeline (F1–F11, F9a, F9b), sample data and agent API implemented, not yet run against Azure. Infrastructure (Bicep), agent deployment, F10 index switch and chat panel not started. |
+| Status | Content pipeline (F1–F11, including F9a, F9b and the F10 agent index switch and index clean-up), sample data, agent API and its deployment pipeline implemented, not yet run against Azure. Infrastructure (Bicep) and chat panel not started. |
 | Related | [architecture.md](architecture.md) |
 
 ## 1. Summary
@@ -51,6 +51,10 @@ Three factors make this more than a file copy:
 | 2026-12-07 | Azure OpenAI region: Central US. |
 | 2026-12-07 | Agent API runtime: .NET 10 (LTS) on the site's existing Windows App Service plan. Python was ruled out because Windows App Service does not support it, and a separate Linux plan would add cost. |
 | 2026-12-07 | F9b evaluates answers by calling the agent API with the pipeline's identity, which is assigned an application app role on the Entra app. Chosen for stability: the gate tests the same code and access path analysts use. |
+| 2026-12-09 | F10 switches the agent API to the release's index by writing `Agent__LiveIndexName` after the site's production checks pass, and repeats the switch on any later run that finds the agent on a different index. Search index aliases were not used because they are available only in preview API versions. Plan: [plans/f10-deploy.md](plans/f10-deploy.md). |
+| 2026-12-09 | F10 keeps the live, rollback and agent indexes and deletes other release indexes; pipeline runs are serialised so clean-up cannot remove an index another run is evaluating. |
+| 2026-12-09 | The agent API is released by its own pipeline (`pipelines/agent-api.yml`), separate from content releases. |
+| 2026-12-09 | App Service plan: Standard (S1) or higher. Deployment slots, used by the site and the agent API, are not available on Basic. |
 
 ## 4. Access requirements
 
@@ -82,6 +86,7 @@ module, so a content run cannot widen access.
 - Secret and sensitive-data scanning that blocks deployment on findings
 - Static site build with MkDocs
 - Zip deployment from the pipeline agent through the private endpoint
+- Switching the agent API to each release's search index, and deleting indexes no longer needed
 - Idempotent runs: deploy only when the content hash changes; retain the previous release for rollback
 - Run report (JSON and Markdown) and a `-WhatIf` mode
 - Read-only preflight verification of access controls
@@ -121,7 +126,7 @@ Stage behaviour as implemented is described in [architecture.md §3](architectur
 | F9 | Preflight | Verify subscription, tenant, private networking, authentication settings and Entra assignment | Implemented |
 | F9a | Index | Chunk pages by heading, embed new or changed chunks, build one index per release; removed pages are absent from the new index | Implemented; not yet run against Azure |
 | F9b | Evaluate | Run the evaluation set against the staging index; fail below any threshold | Implemented; retrieval only until the agent API is deployed; not yet run against Azure |
-| F10 | Deploy | Deploy to the staging slot, verify, swap, verify; switch the agent to the new index | Implemented except the index switch |
+| F10 | Deploy | Deploy to the staging slot, verify, swap, verify; switch the agent to the new index; delete release indexes other than the live, rollback and agent ones | Implemented; not yet run against Azure |
 | F11 | Report | JSON and Markdown: counts, rejections, diff, evaluation scores, commit, pipeline run, duration | Implemented |
 
 F9a, F9b and the agent API make up phase 1. The agent design is described in
@@ -134,14 +139,17 @@ F9a, F9b and the agent API make up phase 1. The agent design is described in
 - PowerShell 7.4 or later on Windows or Linux agents.
 - Dependencies: Az.Accounts and Az.Websites for the Azure stages; MkDocs and Material for MkDocs.
   The Entra assignment check calls Microsoft Graph directly. The AzureAD and MSOnline modules are not used.
-- Agent API: .NET 10 (LTS), hosted on the site's Windows App Service plan; Azure.AI.OpenAI,
-  Azure.Search.Documents and Azure.Identity client libraries.
+- Agent API: .NET 10 (LTS), hosted on the site's Windows App Service plan with its own staging slot;
+  Azure.AI.OpenAI, Azure.Search.Documents and Azure.Identity client libraries. Released by
+  `pipelines/agent-api.yml`.
 - Authentication through the pipeline's workload-identity-federation service connection. No personal
   access tokens, client secrets or publishing profiles.
-- Pipeline identity permissions: *Website Contributor* on the web app, *Reader* on the resource group,
+- Pipeline identity permissions: *Website Contributor* on the web app and on the agent app, *Reader* on the resource group,
   Microsoft Graph *Application.Read.All*; for F9a, *Search Service Contributor* and *Search Index Data
   Contributor* on the search service and *Cognitive Services OpenAI User* on the Azure OpenAI resource;
   for F9b, an application app role assignment on the Entra app used by the site and the agent API.
+  F10 lists and deletes indexes with the *Search Service Contributor* role already granted for F9a.
+- Pipeline runs are serialised by an exclusive lock on the `soc-playbooks-prod` environment.
 - `SupportsShouldProcess` on every operation that changes state; `-StopAfter` to end a run at a given
   stage.
 - Idempotent: a run with no content changes deploys nothing.
@@ -220,6 +228,7 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 | Questions or answers written to logs | Incident details exposed outside the SOC | Content-free telemetry schema; criterion 15 |
 | Sample content mistaken for real guidance | Fictional steps used in a real incident | `dummy: true` front matter, banner on every page, README notice |
 | Token cost grows with usage | Budget overrun | Per-user rate limit; budget alert on the resource group |
+| Agent answers from a different release than the site | Citations point to sections that changed or no longer exist | The switch runs only after the site's production checks pass; every run compares the agent's index with the production manifest and switches when they differ; rollback switches the agent back; the remaining window is the agent's restart, typically under a minute |
 | Pipeline identity misused to query the agent | Answers from an unreleased index; requests outside the rate limit | Index choice honoured only for the object IDs in `PipelinePrincipalIds`; the agent is read-only; the pipeline identity is usable only through workload identity federation from the dedicated pipeline |
 
 ## 11. Assumptions
@@ -228,7 +237,7 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 - The AVD network can be peered to the SOC network, or the private endpoint can be placed in a subnet
   AVD already reaches.
 - A SOC Entra group exists and is maintained by the SOC.
-- The SOC subscription permits App Service (Basic or higher), private endpoints and an agent VM or scale set.
+- The SOC subscription permits App Service (Standard S1 or higher, for deployment slots), private endpoints and an agent VM or scale set.
 - Playbooks are CommonMark-compatible Markdown with local images.
 - Azure Pipelines can use a workload-identity-federation service connection to the SOC subscription.
 
@@ -260,13 +269,13 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 
 | # | Deliverable | State |
 | --- | --- | --- |
-| 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11, F9a and F9b implemented; not yet run against Azure |
-| 2 | Azure Pipelines definition | Written (reference only) |
+| 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11, F9a, F9b and the F10 agent index switch and clean-up implemented; not yet run against Azure |
+| 2 | Azure Pipelines definitions: content (`publish-playbooks.yml`) and agent API (`agent-api.yml`) | Written (reference only) |
 | 3 | Bicep for the SOC resource group: plan, app, slot, private endpoint, NSG, DNS link, agent, search, model, policy assignment | Not started |
-| 4 | Pester test suite | Implemented (71 tests) |
+| 4 | Pester test suite | Implemented (95 tests) |
 | 5 | Setup runbook: Entra app and assignment, peering, RBAC, first deployment | Not started |
 | 6 | Report from the first `-WhatIf` run against the sample playbooks | Not started |
 | 7 | Evidence for acceptance criteria 4–9 and 14 | Not started |
-| 8 | Agent API with four tools and the site chat panel | Agent API implemented (32 tests); chat panel not started; not yet deployed |
+| 8 | Agent API with four tools and the site chat panel | Agent API implemented (33 tests) with a deployment pipeline; chat panel not started; not yet deployed |
 | 9 | 50 fictional playbooks in `samples/playbooks/` | Complete |
 | 10 | Evaluation set (60 questions) and baseline report | Question set complete; baseline report needs a run against Azure |

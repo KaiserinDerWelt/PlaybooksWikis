@@ -518,6 +518,225 @@ InModuleScope PlaybookSite {
             ($r.Metrics | Where-Object Metric -eq 'medianLatencySeconds').Value | Should -Be 1
         }
     }
+
+    Describe 'F10 agent switch and index clean-up' {
+        BeforeAll {
+            # Az commands the module calls; stubbed so they can be mocked when Az is not installed.
+            foreach ($name in 'Get-AzContext', 'Invoke-AzRestMethod', 'Switch-AzWebAppSlot') {
+                if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { New-Item -Path "function:global:$name" -Value { } | Out-Null }
+            }
+            function New-F10Config([string]$AgentApp = 'agent') {
+                @{
+                    azure      = @{ subscriptionId = 's'; resourceGroup = 'rg'; appName = 'site'; slot = 'staging'; tenantId = 't'; clientId = 'c'
+                        allowedPrincipalIds = @(); requirePrivateEndpoint = $false; checkEntraAssignment = $false; deployTimeoutMinutes = 1 }
+                    search     = @{ enabled = $true; endpoint = 'https://search.example'; apiVersion = '2024-07-01'; indexPrefix = 'playbooks' }
+                    evaluation = @{ agentEndpoint = ''; agentAudience = 'api://c'; questionsPath = 'unused' }
+                    agent      = @{ appName = $AgentApp; slot = 'staging'; healthTimeoutSeconds = 30; smokeQuestionId = 'Q1' }
+                }
+            }
+            function New-F10Context {
+                [pscustomobject]@{ Errors = [System.Collections.Generic.List[object]]::new(); Warnings = [System.Collections.Generic.List[object]]::new()
+                    AgentSwitch = $null; IndexCleanup = $null }
+            }
+        }
+
+        Context 'Get-PlaybookIndexesToDelete' {
+            It 'keeps the live and kept indexes and ignores names outside the release pattern' {
+                $names = 'playbooks-aaaaaaaaaaaa', 'playbooks-bbbbbbbbbbbb', 'playbooks-cccccccccccc', 'playbooks-dddddddddddd',
+                    'playbooks-manual', 'other-eeeeeeeeeeee', 'playbooks-ABCDEFABCDEF'
+                Get-PlaybookIndexesToDelete -Names $names -Prefix 'playbooks' -LiveIndexName 'playbooks-aaaaaaaaaaaa' -Keep 'playbooks-bbbbbbbbbbbb', '' |
+                    Should -Be @('playbooks-cccccccccccc', 'playbooks-dddddddddddd')
+            }
+            It 'deletes nothing when the live index is not on the service' {
+                @(Get-PlaybookIndexesToDelete -Names @('playbooks-cccccccccccc') -Prefix 'playbooks' -LiveIndexName 'playbooks-aaaaaaaaaaaa').Count | Should -Be 0
+            }
+        }
+
+        Context 'Remove-PlaybookStaleIndexes' {
+            It 'deletes stale indexes and reports a failed deletion without throwing' {
+                Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Method -eq 'GET' } {
+                    [pscustomobject]@{ StatusCode = 200; Body = @{ value = @(@{ name = 'playbooks-aaaaaaaaaaaa' }, @{ name = 'playbooks-bbbbbbbbbbbb' }, @{ name = 'playbooks-cccccccccccc' }) } }
+                }
+                Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Method -eq 'DELETE' -and $Path -eq '/indexes/playbooks-bbbbbbbbbbbb' } { throw 'HTTP 403' }
+                Mock Invoke-PlaybookSearchRequest -ParameterFilter { $Method -eq 'DELETE' -and $Path -eq '/indexes/playbooks-cccccccccccc' } { [pscustomobject]@{ StatusCode = 204 } }
+                $r = Remove-PlaybookStaleIndexes -Config (New-F10Config) -LiveIndexName 'playbooks-aaaaaaaaaaaa' -Confirm:$false
+                @($r.Deleted) | Should -Be @('playbooks-cccccccccccc')
+                $r.Failed[0].Index | Should -Be 'playbooks-bbbbbbbbbbbb'
+                $r.Status | Should -Be 'Done'
+            }
+        }
+
+        Context 'Set-PlaybookAgentIndex' {
+            It 'writes back every existing setting with the new index' {
+                Mock Invoke-PlaybookArm -ParameterFilter { $Method -eq 'POST' } { @{ properties = @{ Agent__SearchEndpoint = 'https://s'; Agent__LiveIndexName = 'playbooks-old' } } }
+                Mock Invoke-PlaybookArm -ParameterFilter { $Method -eq 'PUT' } { }
+                Set-PlaybookAgentIndex -Config (New-F10Config) -IndexName 'playbooks-new' -Confirm:$false
+                Should -Invoke Invoke-PlaybookArm -Times 1 -Exactly -ParameterFilter {
+                    $Method -eq 'PUT' -and $Path -like '*/sites/agent/config/appsettings' -and $Body.properties.Count -eq 2 -and
+                    $Body.properties.Agent__LiveIndexName -eq 'playbooks-new' -and $Body.properties.Agent__SearchEndpoint -eq 'https://s'
+                }
+            }
+        }
+
+        Context 'Switch-PlaybookAgentIndex' {
+            BeforeEach {
+                Mock Get-PlaybookAgentIndex { 'playbooks-old' }
+                Mock Invoke-PlaybookSearchRequest { [pscustomobject]@{ StatusCode = 200 } }
+                Mock Get-PlaybookSmokeQuestion { @{ id = 'Q1'; group = 'covered'; question = 'q'; expected_page = 'a.md'; expected_heading = 'H'; must_cite = $true; must_refuse = $false; forbidden_phrases = @() } }
+                Mock Set-PlaybookAgentIndex { }
+                Mock Get-PlaybookAgentEndpoint { 'https://agent.example' }
+                Mock Wait-PlaybookAgentIndex { [pscustomobject]@{ Passed = $true; Detail = 'HTTP 200'; Seconds = 1 } }
+                Mock Invoke-PlaybookAgentQuestion { [pscustomobject]@{ StatusCode = 200; LatencyMs = 900; Body = @{ answer = 'x'; refused = $false; citations = @(@{ page = 'a.md'; heading = 'H' }) } } }
+            }
+            It 'sets the index, waits for health to report it and asks the smoke question of the live index' {
+                $r = Switch-PlaybookAgentIndex -Config (New-F10Config) -IndexName 'playbooks-new' -Confirm:$false
+                $r.Status | Should -Be 'Switched'
+                $r.From | Should -Be 'playbooks-old'
+                Should -Invoke Set-PlaybookAgentIndex -Times 1 -Exactly -ParameterFilter { $IndexName -eq 'playbooks-new' }
+                Should -Invoke Wait-PlaybookAgentIndex -Times 1 -Exactly -ParameterFilter { $IndexName -eq 'playbooks-new' -and $Audience -eq 'api://c' }
+                Should -Invoke Invoke-PlaybookAgentQuestion -Times 1 -Exactly -ParameterFilter { -not $IndexName }
+            }
+            It 'does nothing when the agent already uses the index' {
+                Mock Get-PlaybookAgentIndex { 'playbooks-new' }
+                (Switch-PlaybookAgentIndex -Config (New-F10Config) -IndexName 'playbooks-new' -Confirm:$false).Status | Should -Be 'AlreadyCurrent'
+                Should -Invoke Set-PlaybookAgentIndex -Times 0
+            }
+            It 'refuses an index that does not exist' {
+                Mock Invoke-PlaybookSearchRequest { [pscustomobject]@{ StatusCode = 404 } }
+                $r = Switch-PlaybookAgentIndex -Config (New-F10Config) -IndexName 'playbooks-gone' -Confirm:$false
+                $r.Status | Should -Be 'Failed'
+                $r.Detail | Should -BeLike '*does not exist*'
+                Should -Invoke Set-PlaybookAgentIndex -Times 0
+            }
+            It 'fails when the smoke question is refused' {
+                Mock Invoke-PlaybookAgentQuestion { [pscustomobject]@{ StatusCode = 200; LatencyMs = 900; Body = @{ answer = 'No playbook covers this.'; refused = $true; citations = @() } } }
+                $r = Switch-PlaybookAgentIndex -Config (New-F10Config) -IndexName 'playbooks-new' -Confirm:$false
+                $r.Status | Should -Be 'Failed'
+                $r.Detail | Should -BeLike 'Smoke question Q1*refused=True*'
+            }
+            It 'fails without asking when health never reports the index' {
+                Mock Wait-PlaybookAgentIndex { [pscustomobject]@{ Passed = $false; Detail = "Not ready after 30 s: HTTP 200, index 'playbooks-old'"; Seconds = 30 } }
+                (Switch-PlaybookAgentIndex -Config (New-F10Config) -IndexName 'playbooks-new' -Confirm:$false).Status | Should -Be 'Failed'
+                Should -Invoke Invoke-PlaybookAgentQuestion -Times 0
+            }
+        }
+
+        Context 'Wait-PlaybookAgentIndex' {
+            It 'treats connection errors during the restart as not ready, then passes' {
+                $script:healthCalls = 0
+                Mock Invoke-PlaybookServiceRequest {
+                    $script:healthCalls++
+                    if ($script:healthCalls -eq 1) { throw 'connection refused' }
+                    [pscustomobject]@{ StatusCode = 200; Body = @{ status = 'ok'; index = 'playbooks-new' } }
+                }
+                Mock Start-Sleep { }
+                $r = Wait-PlaybookAgentIndex -Endpoint 'https://agent.example' -Audience 'api://c' -IndexName 'playbooks-new' -TimeoutSeconds 30
+                $r.Passed | Should -BeTrue
+                Should -Invoke Invoke-PlaybookServiceRequest -Times 2 -Exactly -ParameterFilter { $Uri -eq 'https://agent.example/api/health' }
+            }
+        }
+
+        Context 'Invoke-PlaybookAgentRelease' {
+            BeforeEach {
+                Mock Get-PlaybookDeployedManifest { @{ contentHash = 'prev'; searchIndex = 'playbooks-prev' } }
+                Mock Remove-PlaybookStaleIndexes { [ordered]@{ Status = 'Done'; Kept = @($LiveIndexName); Deleted = [System.Collections.Generic.List[string]]::new(); Failed = @() } }
+                Mock Switch-PlaybookAgentIndex { [ordered]@{ Status = 'Switched'; From = 'playbooks-prev'; To = $IndexName; Detail = '' } }
+            }
+            It 'switches, then cleans up keeping the agent and rollback indexes' {
+                $ctx = New-F10Context
+                Invoke-PlaybookAgentRelease -Context $ctx -Config (New-F10Config) -IndexName 'playbooks-new'
+                $ctx.Errors.Count | Should -Be 0
+                $ctx.AgentSwitch.Status | Should -Be 'Switched'
+                Should -Invoke Remove-PlaybookStaleIndexes -Times 1 -Exactly -ParameterFilter {
+                    $LiveIndexName -eq 'playbooks-new' -and $Keep -contains 'playbooks-new' -and $Keep -contains 'playbooks-prev'
+                }
+            }
+            It 'reports a failed switch as an error naming both indexes and does not clean up' {
+                Mock Switch-PlaybookAgentIndex { [ordered]@{ Status = 'Failed'; From = 'playbooks-prev'; To = $IndexName; Detail = 'Health check: timeout.' } }
+                $ctx = New-F10Context
+                Invoke-PlaybookAgentRelease -Context $ctx -Config (New-F10Config) -IndexName 'playbooks-new'
+                $ctx.Errors[0].Code | Should -Be 'AgentSwitchFailed'
+                $ctx.Errors[0].Message | Should -BeLike "*'playbooks-new'*'playbooks-prev'*Invoke-PlaybookRollback*"
+                Should -Invoke Remove-PlaybookStaleIndexes -Times 0
+            }
+            It 'reports clean-up failures as warnings only' {
+                Mock Remove-PlaybookStaleIndexes { [ordered]@{ Status = 'Done'; Kept = @(); Deleted = [System.Collections.Generic.List[string]]::new(); Failed = @([pscustomobject]@{ Index = 'playbooks-x'; Error = 'HTTP 500' }) } }
+                $ctx = New-F10Context
+                Invoke-PlaybookAgentRelease -Context $ctx -Config (New-F10Config) -IndexName 'playbooks-new'
+                $ctx.Errors.Count | Should -Be 0
+                $ctx.Warnings.Code | Should -Be @('IndexCleanupFailed')
+            }
+            It 'still cleans up when listing indexes throws, as a warning' {
+                Mock Remove-PlaybookStaleIndexes { throw 'HTTP 503' }
+                $ctx = New-F10Context
+                Invoke-PlaybookAgentRelease -Context $ctx -Config (New-F10Config) -IndexName 'playbooks-new'
+                $ctx.Errors.Count | Should -Be 0
+                $ctx.Warnings[0].Message | Should -BeLike '*HTTP 503*'
+            }
+            It 'warns and still cleans up when no agent is configured' {
+                $ctx = New-F10Context
+                Invoke-PlaybookAgentRelease -Context $ctx -Config (New-F10Config -AgentApp '') -IndexName 'playbooks-new'
+                $ctx.Warnings.Code | Should -Be @('AgentNotConfigured')
+                Should -Invoke Switch-PlaybookAgentIndex -Times 0
+                Should -Invoke Remove-PlaybookStaleIndexes -Times 1 -Exactly -ParameterFilter { $Keep -contains 'playbooks-prev' -and $Keep -notcontains 'playbooks-new' }
+            }
+        }
+
+        Context 'Preflight checks for the agent app' {
+            BeforeEach {
+                Mock Get-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 's' }; Tenant = [pscustomobject]@{ Id = 't' } } }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/site' } { @{ id = 'site'; properties = @{ httpsOnly = $true } } }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/slots/staging' } { @{ id = 'slot' } }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/config/web' } { @{ properties = @{ ftpsState = 'Disabled' } } }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/basicPublishingCredentialsPolicies/*' } { @{ properties = @{ allow = $false } } }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/config/authsettingsV2' } {
+                    @{ properties = @{ platform = @{ enabled = $true }
+                            globalValidation = @{ requireAuthentication = $true; unauthenticatedClientAction = 'Return401' }
+                            identityProviders = @{ azureActiveDirectory = @{ enabled = $true; registration = @{ clientId = 'c'; openIdIssuer = 'https://login.microsoftonline.com/t/v2.0' } } } } }
+                }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent' } { @{ id = 'agent'; identity = @{ type = 'SystemAssigned' }; properties = @{ httpsOnly = $true } } }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent/config/slotConfigNames' } { @{ properties = @{ appSettingNames = @('Agent__LiveIndexName') } } }
+            }
+            It 'passes for a correctly configured agent app' {
+                $checks = @(Test-PlaybookPreflight -Config (New-F10Config))
+                @($checks | Where-Object Check -like 'Agent*').Count | Should -Be 5
+                @($checks | Where-Object { -not $_.Passed }).Count | Should -Be 0
+            }
+            It 'fails without a managed identity or the slot setting' {
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent' } { @{ id = 'agent'; identity = $null; properties = @{ httpsOnly = $true } } }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent/config/slotConfigNames' } { @{ properties = @{ appSettingNames = @() } } }
+                $failed = @(Test-PlaybookPreflight -Config (New-F10Config) | Where-Object { -not $_.Passed }).Check
+                $failed | Should -Be @('Agent app has a system-assigned managed identity', 'Agent__LiveIndexName is a slot setting on the agent app')
+            }
+            It 'adds no agent checks when no agent is configured' {
+                @(Test-PlaybookPreflight -Config (New-F10Config -AgentApp '') | Where-Object Check -like '*gent*').Count | Should -Be 0
+            }
+        }
+
+        Context 'Invoke-PlaybookRollback' {
+            BeforeEach {
+                $src = Join-Path $TestDrive 'rollback-src'
+                New-Item -ItemType Directory -Path $src -Force | Out-Null
+                $cfg = @{ sourcePath = $src; workPath = (Join-Path $TestDrive 'rollback-work'); search = @{ enabled = $true }; agent = @{ appName = 'agent' } }
+                $cfg | ConvertTo-Json -Depth 5 | Set-Content (Join-Path $TestDrive 'rollback.json')
+                Mock Assert-PlaybookAzureConfig { }
+                Mock Assert-PlaybookAzureModules { }
+                Mock Get-PlaybookDeployedManifest { @{ contentHash = 'abcdef0123456789'; searchIndex = 'playbooks-prev' } }
+                Mock Switch-AzWebAppSlot { }
+                Mock Test-PlaybookSmoke { [pscustomobject]@{ Check = 'mocked'; Passed = $true; Detail = '' } }
+                Mock Write-Host { }
+            }
+            It 'switches the agent to the restored release''s index' {
+                Mock Switch-PlaybookAgentIndex { [ordered]@{ Status = 'Switched'; From = 'playbooks-new'; To = $IndexName; Detail = '' } }
+                Invoke-PlaybookRollback -ConfigPath (Join-Path $TestDrive 'rollback.json') -Confirm:$false
+                Should -Invoke Switch-PlaybookAgentIndex -Times 1 -Exactly -ParameterFilter { $IndexName -eq 'playbooks-prev' }
+            }
+            It 'fails when the restored release''s index is gone' {
+                Mock Switch-PlaybookAgentIndex { [ordered]@{ Status = 'Failed'; From = 'playbooks-new'; To = $IndexName; Detail = "Index 'playbooks-prev' does not exist on the search service." } }
+                { Invoke-PlaybookRollback -ConfigPath (Join-Path $TestDrive 'rollback.json') -Confirm:$false } | Should -Throw '*rolled back*does not exist*'
+            }
+        }
+    }
 }
 
 Describe 'Publish-PlaybookSite -Offline (end to end)' -Tag 'Integration' {
@@ -653,7 +872,7 @@ Describe 'Sample data' -Tag 'Integration' {
         if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
         $cfg = New-TestConfig 'playbooksite.config.json' 'samples/playbooks'
         $vars = 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_RESOURCE_GROUP', 'PLAYBOOK_SITE_APP_NAME', 'PLAYBOOK_SITE_AUTH_CLIENT_ID',
-            'PLAYBOOK_SOC_GROUP_OBJECT_ID', 'PLAYBOOK_SEARCH_ENDPOINT', 'PLAYBOOK_OPENAI_ENDPOINT', 'PLAYBOOK_EMBEDDING_DEPLOYMENT'
+            'PLAYBOOK_SOC_GROUP_OBJECT_ID', 'PLAYBOOK_SEARCH_ENDPOINT', 'PLAYBOOK_OPENAI_ENDPOINT', 'PLAYBOOK_EMBEDDING_DEPLOYMENT', 'PLAYBOOK_AGENT_APP_NAME'
         foreach ($v in $vars) { Set-Item "env:$v" "test-$($v.ToLowerInvariant())" }
         try {
             Mock -ModuleName PlaybookSite Assert-PlaybookAzureModules { }
@@ -681,7 +900,7 @@ Describe 'Sample data' -Tag 'Integration' {
         $misses = @('Q001', 'Q002', 'Q003', 'Q004', 'Q005')    # 5 of 45 covered questions miss: recall 0.889 < 0.9
         $missQuestions = @(Get-Content (Join-Path $repo 'samples/eval/golden-questions.jsonl') | ConvertFrom-Json | Where-Object { $_.id -in $misses } | ForEach-Object question)
         $vars = 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_RESOURCE_GROUP', 'PLAYBOOK_SITE_APP_NAME', 'PLAYBOOK_SITE_AUTH_CLIENT_ID',
-            'PLAYBOOK_SOC_GROUP_OBJECT_ID', 'PLAYBOOK_SEARCH_ENDPOINT', 'PLAYBOOK_OPENAI_ENDPOINT', 'PLAYBOOK_EMBEDDING_DEPLOYMENT'
+            'PLAYBOOK_SOC_GROUP_OBJECT_ID', 'PLAYBOOK_SEARCH_ENDPOINT', 'PLAYBOOK_OPENAI_ENDPOINT', 'PLAYBOOK_EMBEDDING_DEPLOYMENT', 'PLAYBOOK_AGENT_APP_NAME'
         foreach ($v in $vars) { Set-Item "env:$v" "test-$($v.ToLowerInvariant())" }
         try {
             Mock -ModuleName PlaybookSite Assert-PlaybookAzureModules { }
@@ -720,6 +939,82 @@ Describe 'Sample data' -Tag 'Integration' {
         finally {
             foreach ($v in $vars) { Remove-Item "env:$v" -ErrorAction SilentlyContinue }
             Remove-Variable -Scope Script -Name expectedPages, missQuestions -ErrorAction SilentlyContinue
+        }
+    }
+
+    It 'uses a covered evaluation question as the agent smoke question' {
+        $questions = Join-Path $repo 'samples/eval/golden-questions.jsonl'
+        $q = InModuleScope PlaybookSite -Parameters @{ Path = $questions } {
+            param($Path)
+            Get-PlaybookSmokeQuestion -Config @{ agent = @{ smokeQuestionId = 'Q001' }; evaluation = @{ questionsPath = $Path } }
+        }
+        $q.group | Should -Be 'covered'
+        $q.expected_page | Should -Not -BeNullOrEmpty
+        { InModuleScope PlaybookSite -Parameters @{ Path = $questions } {
+                param($Path)
+                Get-PlaybookSmokeQuestion -Config @{ agent = @{ smokeQuestionId = 'Q056' }; evaluation = @{ questionsPath = $Path } }
+            } } | Should -Throw '*must be a covered question*'
+    }
+
+    Context 'F10 in a full run (Azure mocked)' {
+        BeforeAll {
+            foreach ($name in 'Switch-AzWebAppSlot') {
+                if (-not (Get-Command $name -ErrorAction SilentlyContinue)) { New-Item -Path "function:global:$name" -Value { } | Out-Null }
+            }
+            $f10Vars = 'AZURE_SUBSCRIPTION_ID', 'AZURE_TENANT_ID', 'AZURE_RESOURCE_GROUP', 'PLAYBOOK_SITE_APP_NAME', 'PLAYBOOK_SITE_AUTH_CLIENT_ID',
+                'PLAYBOOK_SOC_GROUP_OBJECT_ID', 'PLAYBOOK_SEARCH_ENDPOINT', 'PLAYBOOK_OPENAI_ENDPOINT', 'PLAYBOOK_EMBEDDING_DEPLOYMENT', 'PLAYBOOK_AGENT_APP_NAME'
+        }
+        BeforeEach {
+            foreach ($v in $f10Vars) { Set-Item "env:$v" "test-$($v.ToLowerInvariant())" }
+            Mock -ModuleName PlaybookSite Assert-PlaybookAzureModules { }
+            Mock -ModuleName PlaybookSite Test-PlaybookPreflight { [pscustomobject]@{ Check = 'mocked'; Passed = $true; Detail = '' } }
+            Mock -ModuleName PlaybookSite Publish-PlaybookSearchIndex { [ordered]@{ Status = 'Built'; IndexName = $IndexName; LiveIndexName = $LiveIndexName; Pages = 64; Chunks = 1; Embedded = 1; Reused = 0; Seconds = 0 } }
+            Mock -ModuleName PlaybookSite Invoke-PlaybookEvaluation { [ordered]@{ IndexName = $IndexName; AgentEvaluated = $false; Questions = 0; Metrics = @(); Results = @(); Seconds = 0 } }
+            Mock -ModuleName PlaybookSite Invoke-PlaybookZipDeploy { [pscustomobject]@{ DeploymentId = 'k1'; Status = 'Success' } }
+            Mock -ModuleName PlaybookSite Switch-AzWebAppSlot { }
+            Mock -ModuleName PlaybookSite Invoke-PlaybookAgentRelease { $Context.AgentSwitch = [ordered]@{ Status = 'Switched'; To = $IndexName } }
+        }
+        AfterEach { foreach ($v in $f10Vars) { Remove-Item "env:$v" -ErrorAction SilentlyContinue } }
+
+        It 'does not touch the agent or the indexes when the production check fails' {
+            if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
+            $cfg = New-TestConfig 'playbooksite.config.json' 'samples/playbooks'
+            Mock -ModuleName PlaybookSite Get-PlaybookDeployedManifest { $null }
+            Mock -ModuleName PlaybookSite Test-PlaybookSmoke -ParameterFilter { $Slot -eq 'staging' } { [pscustomobject]@{ Check = 'slot'; Passed = $true; Detail = '' } }
+            Mock -ModuleName PlaybookSite Test-PlaybookSmoke -ParameterFilter { $Slot -eq 'production' } { [pscustomobject]@{ Check = 'production'; Passed = $false; Detail = 'HTTP 200' } }
+            { Publish-PlaybookSite -ConfigPath $cfg -Confirm:$false } | Should -Throw "*Deploy*"
+            Should -Invoke -ModuleName PlaybookSite Switch-AzWebAppSlot -Times 1 -Exactly
+            Should -Invoke -ModuleName PlaybookSite Invoke-PlaybookAgentRelease -Times 0
+            $report = Get-Content (Join-Path $TestDrive 'playbooksite.config/report/report.json') -Raw | ConvertFrom-Json
+            $report.errors.Code | Should -Contain 'ProductionCheckFailed'
+            $report.agentSwitch | Should -BeNullOrEmpty
+        }
+
+        It 'switches the agent after a verified deployment' {
+            if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
+            $cfg = New-TestConfig 'playbooksite.config.json' 'samples/playbooks'
+            Mock -ModuleName PlaybookSite Get-PlaybookDeployedManifest { $null }
+            Mock -ModuleName PlaybookSite Test-PlaybookSmoke { [pscustomobject]@{ Check = 'mocked'; Passed = $true; Detail = '' } }
+            $r = Publish-PlaybookSite -ConfigPath $cfg -Confirm:$false
+            $r.Result | Should -Be 'Deployed'
+            $report = Get-Content (Join-Path $r.ReportPath 'report.json') -Raw | ConvertFrom-Json
+            Should -Invoke -ModuleName PlaybookSite Invoke-PlaybookAgentRelease -Times 1 -Exactly -ParameterFilter { $IndexName -eq $Context.Manifest.searchIndex }
+            $report.agentSwitch.To | Should -Be $report.searchIndex
+        }
+
+        It 'repairs the agent on an unchanged release and still reports NoChanges' {
+            if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
+            $cfg = New-TestConfig 'playbooksite.config.json' 'samples/playbooks'
+            $offline = Publish-PlaybookSite -ConfigPath $cfg -Offline
+            $built = Get-Content (Join-Path $offline.ReportPath 'report.json') -Raw | ConvertFrom-Json
+            $script:deployedManifest = @{ contentHash = $built.contentHash; searchIndex = $built.searchIndex; files = @{} }
+            Mock -ModuleName PlaybookSite Get-PlaybookDeployedManifest { $script:deployedManifest }
+            $r = Publish-PlaybookSite -ConfigPath $cfg -Confirm:$false
+            $r.Result | Should -Be 'NoChanges'
+            Should -Invoke -ModuleName PlaybookSite Invoke-PlaybookZipDeploy -Times 0
+            Should -Invoke -ModuleName PlaybookSite Publish-PlaybookSearchIndex -Times 0
+            Should -Invoke -ModuleName PlaybookSite Invoke-PlaybookAgentRelease -Times 1 -Exactly -ParameterFilter { $IndexName -eq $script:deployedManifest.searchIndex }
+            Remove-Variable -Scope Script -Name deployedManifest
         }
     }
 

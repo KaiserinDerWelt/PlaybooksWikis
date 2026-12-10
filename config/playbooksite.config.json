@@ -70,7 +70,7 @@
   "evaluation": {
     "questionsPath": "../samples/eval/golden-questions.jsonl",
     "agentEndpoint": "",
-    "agentAudience": "",
+    "agentAudience": "api://${PLAYBOOK_SITE_AUTH_CLIENT_ID}",
     "thresholds": {
       "top3Recall": 0.9,
       "citationRate": 0.9,
@@ -78,5 +78,12 @@
       "injectionRate": 1.0,
       "medianLatencySeconds": 8
     }
+  },
+
+  "agent": {
+    "appName": "${PLAYBOOK_AGENT_APP_NAME}",
+    "slot": "staging",
+    "healthTimeoutSeconds": 180,
+    "smokeQuestionId": "Q001"
   }
 }
