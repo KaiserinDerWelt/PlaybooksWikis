@@ -31,6 +31,9 @@ Content under `samples/` is fictional and must not be used as operational guidan
 | `samples/negative/` | Inputs that must stop a run: planted secrets and a name collision. |
 | `docs/architecture.md` | Architecture, pipeline stages, agent design, operational requirements. |
 | `docs/task-definition.md` | Requirements, acceptance criteria, risks and decision log. |
+| `infra/` | Bicep templates for the SOC resource group and the network pieces. See [infra/README.md](infra/README.md). |
+| `pipelines/infra.yml` | Azure Pipelines definition for the infrastructure: template tests on pull requests, what-if and approved deployment from `main`. Reference only. |
+| `tests/Infra.Tests.ps1` | Pester tests over the compiled Bicep templates (tag `Infra`); skipped without the Bicep CLI. |
 | `docs/plans/` | One plan per feature, written before the feature is built. |
 
 ## Pipeline overview
@@ -64,6 +67,7 @@ Stage details and the checks performed by F9 are in [docs/architecture.md](docs/
 - For stages F8 to F10 only: Az.Accounts and Az.Websites, and an authenticated Azure context
 - For F9a: an Azure AI Search service and an Azure OpenAI embedding deployment, reachable from the pipeline agent
 - For the agent API: .NET 10 SDK
+- For the infrastructure templates and their tests: Bicep CLI
 
 ## Usage
 
@@ -158,7 +162,7 @@ to `secretScan.allowlist`, after review confirms a false positive.
 | Sample playbooks (50) and evaluation set (60 questions) | Complete; the sample set builds offline with no errors |
 | Search indexing (F9a) | Implemented; not yet run against Azure |
 | Evaluation gate (F9b) | Implemented; gates retrieval only until `evaluation.agentEndpoint` is set; not yet run against Azure |
-| Bicep templates for the resource group | Not started |
+| Bicep templates for the resource group | Written, with pipeline and 10 template tests; not yet deployed |
 | Microsoft Sentinel triage (phase 2) | Not started |
 
 ## Security

@@ -33,6 +33,9 @@ plan, also with a staging slot (see 4.8).
 Deployment uses the Kudu zip-deploy API on the private SCM endpoint. Microsoft-hosted pipeline agents
 cannot reach that endpoint, so the pipeline runs on a self-hosted agent inside the SOC virtual network.
 
+The resources are defined in Bicep under [`infra/`](../infra/README.md): `network.bicep` for the subnets,
+NSG and DNS zone links (network team), and `main.bicep` for everything in the SOC resource group. See 4.9.
+
 ## 3. Publishing pipeline
 
 ![Deployment flow](images/deployment-flow.png)
@@ -400,6 +403,27 @@ it served before the swap. Because `Agent__LiveIndexName` is a slot setting, the
 leaves production on its current index. The staging slot therefore needs its own copy of the required
 settings to start. The pipeline uses the same agent pool and service connection as the content pipeline.
 
+### 4.9 Infrastructure deployment
+
+`pipelines/infra.yml` deploys `infra/main.bicep`: offline build, lint and template tests on pull requests;
+*what-if* on `main`, published as an artifact; deployment after approval on the `soc-playbooks-infra`
+environment by the subscription owner; then the content pipeline's preflight (F1–F9) against the result.
+
+- **Identity.** A separate service connection with *Contributor* and *Role Based Access Control
+  Administrator* on the resource group, the latter limited by a condition to the roles the template assigns.
+  The content pipeline cannot change network, identity or service settings.
+- **Network.** `infra/network.bicep` is deployed by the network team into the virtual network's resource
+  group. The NSG on the endpoint subnet admits HTTPS only from the AVD session hosts, the pipeline agent and
+  the agent API's integration subnet, and network policies are enabled on the subnet so the NSG applies to the
+  private endpoints.
+- **The agent's index.** ARM replaces app settings as a whole. The pipeline reads the current
+  `Agent__LiveIndexName` and passes it to the deployment, so a redeployment does not undo F10.
+- **Entra.** The app registration, its scope and app role, and the assignments are created by the Entra
+  administrators (setup runbook outline in `infra/README.md`); the template takes the client ID.
+- **Policy.** Built-in definitions for local authentication on AI Search and Azure AI services, effect
+  *Audit* until the first clean compliance scan.
+- **Tests.** `tests/Infra.Tests.ps1` asserts in the compiled templates every setting the F9 checks verify.
+
 ## 5. Phase 2: incident triage (roadmap)
 
 ![Roadmap](images/roadmap.png)
@@ -410,6 +434,8 @@ requires read-only Sentinel permissions, a separate evaluation set of synthetic 
 security review. It starts only after phase 1 passes its evaluation gate.
 
 ## 6. Deployment prerequisites
+
+The resources below are created by the templates in `infra/` (see 4.9), except where noted.
 
 - Self-hosted agent in the SOC virtual network, with the `privatelink.azurewebsites.net` private DNS
   zone linked to that network.
@@ -442,6 +468,9 @@ security review. It starts only after phase 1 passes its evaluation gate.
   finds the expected page in the top 3 for 41 of 45 covered questions (0.911), just above the 0.9
   threshold; the hybrid query has not been measured against a real index.
 - The site's chat panel is not built.
+- The Bicep templates have not been deployed. The .NET 10 stack value for Windows App Service
+  (`netFrameworkVersion: v10.0`) and the Application Insights collection of the agent's telemetry are
+  unverified. Azure Policy covers local authentication only; public network access is enforced by F9.
 - The rate limit is kept in memory per app instance; with several instances, each enforces its own limit.
 - The site swap and the agent index switch are not atomic. Between the swap and the end of the agent's
   restart, typically under a minute, the agent answers from the previous release's index, so a citation

@@ -1,0 +1,133 @@
+# REFERENCE ARCHITECTURE ONLY: this pipeline is not run from the portfolio repository.
+#
+# Infrastructure for the SOC resource group (infra/main.bicep). Validates offline on pull requests,
+# shows what-if on main, and deploys after the subscription owner approves.
+# Requirements:
+#   - Service connection sc-soc-playbooks-infra-wif (workload identity federation) with Contributor and
+#     Role Based Access Control Administrator on the resource group, the latter limited by a condition to
+#     the roles main.bicep assigns. It is not the content pipeline's connection.
+#   - Environment soc-playbooks-infra with the subscription owner as approver.
+#   - Pipeline variables for the PLAYBOOK_* values read by infra/main.bicepparam.
+#   - network.bicep is deployed separately by the network team; its outputs are the subnet and DNS zone variables.
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [infra/*, pipelines/infra.yml]
+
+pr:
+  branches:
+    include: [main]
+  paths:
+    include: [infra/*, pipelines/infra.yml, tests/Infra.Tests.ps1]
+
+variables:
+  resourceGroup: $(AZURE_RESOURCE_GROUP)
+  agentAppName: $(PLAYBOOK_AGENT_APP_NAME)
+
+stages:
+  - stage: Validate
+    displayName: Build, lint and test templates
+    pool:
+      name: soc-playbooks-agents
+    jobs:
+      - job: Validate
+        steps:
+          - checkout: self
+            fetchDepth: 1
+
+          - script: |
+              set -e
+              bicep build infra/main.bicep --stdout > /dev/null
+              bicep build infra/network.bicep --stdout > /dev/null
+              bicep lint infra/main.bicep
+              bicep lint infra/network.bicep
+            displayName: bicep build and lint
+
+          - task: PowerShell@2
+            displayName: Template tests (Pester, tag Infra)
+            inputs:
+              pwsh: true
+              targetType: inline
+              script: |
+                $result = Invoke-Pester -Path ./tests/Infra.Tests.ps1 -Output Detailed -PassThru
+                if ($result.FailedCount -gt 0 -or $result.PassedCount -eq 0) { throw 'Template tests failed or did not run.' }
+
+  - stage: Plan
+    displayName: What-if
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    pool:
+      name: soc-playbooks-agents
+    jobs:
+      - job: WhatIf
+        steps:
+          - checkout: self
+            fetchDepth: 1
+
+          - task: AzureCLI@2
+            displayName: Read the agent's live index, then what-if
+            inputs:
+              azureSubscription: sc-soc-playbooks-infra-wif
+              scriptType: pscore
+              scriptLocation: inlineScript
+              inlineScript: |
+                # Decision D4: pass the current Agent__LiveIndexName so the deployment does not undo F10.
+                $index = az webapp config appsettings list -g '$(resourceGroup)' -n '$(agentAppName)' `
+                    --query "[?name=='Agent__LiveIndexName'].value | [0]" -o tsv 2>$null
+                if (-not $index) { $index = 'playbooks-none' }
+                $env:PLAYBOOK_AGENT_LIVE_INDEX = $index
+                Write-Host "Agent__LiveIndexName: $index"
+                az deployment group what-if -g '$(resourceGroup)' --template-file infra/main.bicep `
+                    --parameters infra/main.bicepparam --no-pretty-print | Out-File $(Build.ArtifactStagingDirectory)/what-if.json
+                if ($LASTEXITCODE -ne 0) { throw 'what-if failed.' }
+                az deployment group what-if -g '$(resourceGroup)' --template-file infra/main.bicep --parameters infra/main.bicepparam
+
+          - task: PublishPipelineArtifact@1
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/what-if.json
+              artifact: what-if
+
+  - stage: Deploy
+    displayName: Deploy (approval required)
+    dependsOn: Plan
+    jobs:
+      - deployment: Deploy
+        pool:
+          name: soc-playbooks-agents
+        environment: soc-playbooks-infra
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  fetchDepth: 1
+
+                - task: AzureCLI@2
+                  displayName: Deploy main.bicep
+                  inputs:
+                    azureSubscription: sc-soc-playbooks-infra-wif
+                    scriptType: pscore
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      # Read the index again: a content release may have run since the what-if.
+                      $index = az webapp config appsettings list -g '$(resourceGroup)' -n '$(agentAppName)' `
+                          --query "[?name=='Agent__LiveIndexName'].value | [0]" -o tsv 2>$null
+                      if (-not $index) { $index = 'playbooks-none' }
+                      $env:PLAYBOOK_AGENT_LIVE_INDEX = $index
+                      az deployment group create -g '$(resourceGroup)' --name "playbooks-$(Build.BuildId)" `
+                          --template-file infra/main.bicep --parameters infra/main.bicepparam
+                      if ($LASTEXITCODE -ne 0) { throw 'Deployment failed.' }
+
+                # Verify the result with the content pipeline's identity and its F9 checks (read only).
+                - task: AzurePowerShell@5
+                  displayName: Preflight against the deployed environment (F1-F8 and F9 via -WhatIf)
+                  inputs:
+                    azureSubscription: sc-soc-playbooks-wif
+                    ScriptType: InlineScript
+                    azurePowerShellVersion: LatestVersion
+                    pwsh: true
+                    Inline: |
+                      Import-Module ./src/PlaybookSite/PlaybookSite.psd1 -Force
+                      Publish-PlaybookSite -ConfigPath config/playbooksite.config.json -StopAfter Preflight -Confirm:$false

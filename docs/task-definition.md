@@ -4,7 +4,7 @@
 | --- | --- |
 | Owner | KaiserinDerWelt |
 | Created | 2026-11-23 |
-| Status | Content pipeline (F1–F11, including F9a, F9b, the F9 checks of the search and model services, and the F10 agent index switch and index clean-up), sample data, agent API and its deployment pipeline implemented, not yet run against Azure. Infrastructure (Bicep) and chat panel not started. |
+| Status | Content pipeline (F1–F11, including F9a, F9b and the F10 agent index switch and index clean-up), sample data, agent API and its deployment pipeline implemented, not yet run against Azure. Bicep templates and their pipeline written, not yet deployed. Chat panel not started. |
 | Related | [architecture.md](architecture.md) |
 
 ## 1. Summary
@@ -55,6 +55,9 @@ Three factors make this more than a file copy:
 | 2026-12-09 | F10 keeps the live, rollback and agent indexes and deletes other release indexes; pipeline runs are serialised so clean-up cannot remove an index another run is evaluating. |
 | 2026-12-09 | The agent API is released by its own pipeline (`pipelines/agent-api.yml`), separate from content releases. |
 | 2026-12-09 | App Service plan: Standard (S1) or higher. Deployment slots, used by the site and the agent API, are not available on Basic. |
+| 2026-12-11 | Infrastructure as two Bicep templates: `infra/network.bicep` (network team) and `infra/main.bicep` (SOC resource group). The Entra app registration stays outside Bicep, so the deployment identity needs no Graph write permission. Plan: [plans/bicep-infra.md](plans/bicep-infra.md). |
+| 2026-12-11 | Infrastructure is deployed by its own service connection (*Contributor* and condition-limited *Role Based Access Control Administrator*) after approval by the subscription owner; the content pipeline's identity cannot change infrastructure. |
+| 2026-12-11 | A redeployment passes the agent's current `Agent__LiveIndexName` as a parameter, so infrastructure changes do not undo F10. |
 
 ## 4. Access requirements
 
@@ -275,8 +278,8 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 | --- | --- | --- |
 | 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11, F9a, F9b and the F10 agent index switch and clean-up implemented; not yet run against Azure |
 | 2 | Azure Pipelines definitions: content (`publish-playbooks.yml`) and agent API (`agent-api.yml`) | Written (reference only) |
-| 3 | Bicep for the SOC resource group: plan, app, slot, private endpoint, NSG, DNS link, agent, search, model, policy assignment | Not started |
-| 4 | Pester test suite | Implemented (106 tests) |
+| 3 | Bicep for the SOC resource group: plan, app, slot, private endpoint, NSG, DNS link, agent, search, model, policy assignment | Written in `infra/` with `pipelines/infra.yml` and template tests; not yet deployed. The self-hosted pipeline agent is not included (open question 3) |
+| 4 | Pester test suite | Implemented (95 tests) |
 | 5 | Setup runbook: Entra app and assignment, peering, RBAC, first deployment | Not started |
 | 6 | Report from the first `-WhatIf` run against the sample playbooks | Not started |
 | 7 | Evidence for acceptance criteria 4–9 and 14 | Not started |
