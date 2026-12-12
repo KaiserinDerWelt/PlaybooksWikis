@@ -81,6 +81,11 @@
     }
   },
 
+  "chat": {
+    "enabled": false,
+    "agentEndpoint": ""
+  },
+
   "agent": {
     "appName": "${PLAYBOOK_AGENT_APP_NAME}",
     "slot": "staging",

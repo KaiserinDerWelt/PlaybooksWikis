@@ -41,6 +41,9 @@ stages:
                 $result = Invoke-Pester -Path ./tests -Output Detailed -PassThru
                 if ($result.FailedCount -gt 0) { throw "$($result.FailedCount) Pester test(s) failed." }
 
+          - script: node --test "tests/chat/*.test.mjs"
+            displayName: Chat panel logic tests (node --test)
+
           - task: PowerShell@2
             displayName: Validate and build playbooks (F1-F7)
             inputs:
