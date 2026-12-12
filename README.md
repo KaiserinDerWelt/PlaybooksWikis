@@ -1,3 +1,5 @@
+**English** | [Deutsch](README.de.md)
+
 # PlaybooksWikis
 
 A pipeline that publishes Markdown incident-response playbooks as a private static site on Azure App
