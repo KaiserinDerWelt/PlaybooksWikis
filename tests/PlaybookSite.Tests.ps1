@@ -783,6 +783,7 @@ InModuleScope PlaybookSite {
 
         Context 'Preflight checks for the agent app' {
             BeforeEach {
+                Mock Test-PlaybookSearchAndModelPreflight { }
                 Mock Get-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 's' }; Tenant = [pscustomobject]@{ Id = 't' } } }
                 Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/site' } { @{ id = 'site'; properties = @{ httpsOnly = $true } } }
                 Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/slots/staging' } { @{ id = 'slot' } }
@@ -806,6 +807,14 @@ InModuleScope PlaybookSite {
                 Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent/config/slotConfigNames' } { @{ properties = @{ appSettingNames = @() } } }
                 $failed = @(Test-PlaybookPreflight -Config (New-F10Config) | Where-Object { -not $_.Passed }).Check
                 $failed | Should -Be @('Agent app has a system-assigned managed identity', 'Agent__LiveIndexName is a slot setting on the agent app')
+            }
+            It 'runs the search and model checks only when search is enabled' {
+                $null = Test-PlaybookPreflight -Config (New-F10Config)
+                Should -Invoke Test-PlaybookSearchAndModelPreflight -Times 1 -Exactly
+                $config = New-F10Config
+                $config.search.enabled = $false
+                $null = Test-PlaybookPreflight -Config $config
+                Should -Invoke Test-PlaybookSearchAndModelPreflight -Times 1 -Exactly
             }
             It 'adds no agent checks when no agent is configured' {
                 @(Test-PlaybookPreflight -Config (New-F10Config -AgentApp '') | Where-Object Check -like '*gent*').Count | Should -Be 0

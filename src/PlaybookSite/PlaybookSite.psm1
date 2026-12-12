@@ -38,6 +38,9 @@ $script:SearchResource = 'https://search.azure.com'
 $script:CognitiveResource = 'https://cognitiveservices.azure.com'
 $script:SearchSchemaVersion = 1
 $script:AgentIndexSetting = 'Agent__LiveIndexName'
+# Built-in role definition IDs (stable across tenants).
+$script:RoleSearchIndexDataReader = '1407120a-92aa-4202-b7e9-c0e197c71c8f'
+$script:RoleCognitiveServicesOpenAIUser = '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
 
 foreach ($assembly in 'System.IO.Compression', 'System.IO.Compression.ZipFile') {
     try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { Write-Verbose "Assembly $assembly already available." }
@@ -188,8 +191,9 @@ function Assert-PlaybookAzureModules {
 }
 
 function Invoke-PlaybookArmGet {
-    param([Parameter(Mandatory)][string]$Path, [string]$ApiVersion = '2024-04-01', [switch]$AllowNotFound)
-    $response = Invoke-AzRestMethod -Method GET -Path "$($Path)?api-version=$ApiVersion" -ErrorAction Stop
+    param([Parameter(Mandatory)][string]$Path, [string]$ApiVersion = '2024-04-01', [switch]$AllowNotFound, [string]$Query)
+    $uri = "$($Path)?api-version=$ApiVersion$(if ($Query) { "&$Query" })"
+    $response = Invoke-AzRestMethod -Method GET -Path $uri -ErrorAction Stop
     if ($AllowNotFound -and $response.StatusCode -eq 404) { return $null }
     if ($response.StatusCode -ge 400) { throw "ARM GET $Path returned $($response.StatusCode)." }
     return ($response.Content | ConvertFrom-Json -Depth 20 -AsHashtable)
@@ -283,6 +287,7 @@ function Read-PlaybookConfig {
             embeddingDeployment = ''
             embeddingModel      = 'text-embedding-3-small'
             dimensions          = 1536
+            location            = 'centralus'  # region of the Azure OpenAI account (F9 check 19)
             batchSize           = 16
         }
         evaluation = @{

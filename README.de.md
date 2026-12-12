@@ -36,6 +36,9 @@ Die verlinkten Detaildokumente (Architektur, Aufgabendefinition, Agent-API, Feat
 | `samples/negative/` | Eingaben, die einen Lauf abbrechen müssen: eingeschleuste Secrets und eine Namenskollision. |
 | `docs/architecture.md` | Architektur, Pipeline-Stufen, Agent-Design, betriebliche Anforderungen. |
 | `docs/task-definition.md` | Anforderungen, Abnahmekriterien, Risiken und Entscheidungsprotokoll. |
+| `infra/` | Bicep-Vorlagen für die SOC-Ressourcengruppe und die Netzwerkteile. Siehe [infra/README.md](infra/README.md). |
+| `pipelines/infra.yml` | Azure-Pipelines-Definition für die Infrastruktur: Vorlagentests bei Pull Requests, What-if und freigegebene Bereitstellung aus `main`. Nur als Referenz. |
+| `tests/Infra.Tests.ps1` | Pester-Tests über die kompilierten Bicep-Vorlagen (Tag `Infra`); ohne Bicep CLI übersprungen. |
 | `docs/plans/` | Ein Plan pro Feature, verfasst vor der Umsetzung. |
 
 ## Pipeline im Überblick
@@ -54,7 +57,7 @@ Bericht geschrieben, auch bei fehlgeschlagenen.
 | F6 Navigation | `mkdocs.yml`, Navigation, Startseite und `web.config` erzeugen |
 | F7 Build | `mkdocs build --strict`, Content Security Policy, Inhaltsmanifest, ZIP-Paket |
 | F8 Diff | Manifest mit dem Manifest in Produktion vergleichen |
-| F9 Preflight | Rein lesende Prüfung der Netzwerk-, Authentifizierungs- und Entra-Zuweisungseinstellungen |
+| F9 Preflight | Rein lesende Prüfung der Netzwerk-, Authentifizierungs- und Entra-Zuweisungseinstellungen sowie der Such- und Azure-OpenAI-Dienste, von denen der Agent abhängt |
 | F9a Index | Seiten nach Überschriften in Chunks zerlegen, neue oder geänderte Chunks einbetten, den Azure-AI-Search-Index des Releases aufbauen |
 | F9b Evaluate | Evaluierungsdatensatz gegen den neuen Index ausführen (und gegen die Agent-API, sobald konfiguriert); bei Unterschreiten eines Schwellenwerts abbrechen |
 | F10 Deploy | ZIP-Bereitstellung in den Staging-Slot, Smoke-Test, Slot-Tausch, Smoke-Test in Produktion; Agent-API auf den Index des Releases umstellen; nicht mehr benötigte Release-Indizes löschen |
@@ -71,6 +74,7 @@ Details zu den Stufen und den Prüfungen von F9 stehen in [docs/architecture.md]
 - Nur für die Stufen F8 bis F10: Az.Accounts und Az.Websites sowie ein angemeldeter Azure-Kontext
 - Für F9a: ein Azure-AI-Search-Dienst und ein Azure-OpenAI-Embedding-Deployment, die vom Pipeline-Agenten aus erreichbar sind
 - Für die Agent-API: .NET 10 SDK
+- Für die Infrastrukturvorlagen und ihre Tests: Bicep CLI
 
 ## Verwendung
 
@@ -131,7 +135,7 @@ vorhanden sind.
 | `PLAYBOOK_SITE_AUTH_CLIENT_ID` | Client-ID der Entra-App-Registrierung, die die App-Service-Authentifizierung verwendet |
 | `PLAYBOOK_SOC_GROUP_OBJECT_ID` | Objekt-ID der einzigen Gruppe, die für diese App zugelassen ist |
 | `PLAYBOOK_SEARCH_ENDPOINT` | Azure-AI-Search-Endpunkt, `https://<service>.search.windows.net` |
-| `PLAYBOOK_OPENAI_ENDPOINT` | Azure-OpenAI-Endpunkt (Central US), `https://<resource>.openai.azure.com` |
+| `PLAYBOOK_OPENAI_ENDPOINT` | Azure-OpenAI-Endpunkt (Central US, geprüft gegen `openai.location`), `https://<resource>.openai.azure.com` |
 | `PLAYBOOK_EMBEDDING_DEPLOYMENT` | Name des Embedding-Modell-Deployments |
 | `PLAYBOOK_AGENT_APP_NAME` | Name der App-Service-App der Agent-API (siehe Abschnitt `agent` unten) |
 
@@ -166,7 +170,7 @@ in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalar
 | Element | Stand |
 | --- | --- |
 | Modul, Stufen F1 bis F11 | Implementiert; noch nicht gegen Azure ausgeführt |
-| Pester-Tests | Implementiert; 115 Tests erfolgreich |
+| Pester-Tests | Implementiert; 106 Tests erfolgreich |
 | Agent-API | Implementiert; 33 xUnit-Tests erfolgreich; noch nicht bereitgestellt |
 | Pipeline der Agent-API (`agent-api.yml`) | Verfasst (nur als Referenz) |
 | Indexwechsel des Agenten und Bereinigung alter Indizes (F10) | Implementiert; noch nicht gegen Azure ausgeführt |
@@ -175,7 +179,7 @@ in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalar
 | Beispiel-Playbooks (50) und Evaluierungsdatensatz (60 Fragen) | Abgeschlossen; die Beispieldaten bauen offline fehlerfrei |
 | Suchindexierung (F9a) | Implementiert; noch nicht gegen Azure ausgeführt |
 | Evaluierungs-Gate (F9b) | Implementiert; prüft nur die Retrieval-Qualität, bis `evaluation.agentEndpoint` gesetzt ist; noch nicht gegen Azure ausgeführt |
-| Bicep-Vorlagen für die Ressourcengruppe | Nicht begonnen |
+| Bicep-Vorlagen für die Ressourcengruppe | Verfasst, mit Pipeline und 10 Vorlagentests; noch nicht bereitgestellt |
 | Microsoft-Sentinel-Triage (Phase 2) | Nicht begonnen |
 
 ## Sicherheit

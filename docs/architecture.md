@@ -33,6 +33,9 @@ plan, also with a staging slot (see 4.8).
 Deployment uses the Kudu zip-deploy API on the private SCM endpoint. Microsoft-hosted pipeline agents
 cannot reach that endpoint, so the pipeline runs on a self-hosted agent inside the SOC virtual network.
 
+The resources are defined in Bicep under [`infra/`](../infra/README.md): `network.bicep` for the subnets,
+NSG and DNS zone links (network team), and `main.bicep` for everything in the SOC resource group. See 4.9.
+
 ## 3. Publishing pipeline
 
 ![Deployment flow](images/deployment-flow.png)
@@ -78,6 +81,31 @@ When `agent.appName` is set:
 12. The agent app exists in the configured resource group, has HTTPS only enabled, and has App Service authentication enabled and required, using the same Entra app as the site.
 13. The agent app has a system-assigned managed identity.
 14. `Agent__LiveIndexName` is a slot setting on the agent app, so a code swap of the agent does not change its index.
+
+When `search.enabled` is true, the Azure AI Search service and the Azure OpenAI account are found in the
+resource group by matching `search.endpoint` and `openai.endpoint`:
+
+15. The search service exists in the configured resource group.
+16. The search service has public network access disabled.
+17. The search service has key authentication disabled (`disableLocalAuth`).
+18. The search service has at least one approved private endpoint connection.
+19. The Azure OpenAI account exists in the configured resource group, in `openai.location` (default `centralus`).
+20. The Azure OpenAI account has public network access disabled.
+21. The Azure OpenAI account has key authentication disabled.
+22. The Azure OpenAI account has at least one approved private endpoint connection.
+23. The deployment named in `openai.embeddingDeployment` exists and runs `openai.embeddingModel`.
+
+When `agent.appName` is also set:
+
+24. The agent's `Agent__SearchEndpoint`, `Agent__OpenAIEndpoint`, `Agent__EmbeddingDeployment` and
+    `Agent__EmbeddingDimensions` match the pipeline's configuration. Otherwise the agent would embed questions
+    with a different model than the index, which degrades answers without any error.
+25. The agent's chat deployment (`Agent__ChatDeployment`) exists on the Azure OpenAI account.
+26. The agent's managed identity holds *Search Index Data Reader* on the search service and *Cognitive
+    Services OpenAI User* on the Azure OpenAI account, assigned at the resource or a parent scope.
+
+If a service is not found, its dependent checks are skipped; the missing service is the reported failure.
+Checks 15–26 need only *Reader* on the resource group, which the pipeline identity already has.
 
 ### 3.3 Deployment (F10)
 
@@ -375,28 +403,26 @@ it served before the swap. Because `Agent__LiveIndexName` is a slot setting, the
 leaves production on its current index. The staging slot therefore needs its own copy of the required
 settings to start. The pipeline uses the same agent pool and service connection as the content pipeline.
 
-### 4.10 Chat panel
+### 4.9 Infrastructure deployment
 
-With `chat.enabled`, F6 adds a panel to every page of the site (`src/PlaybookSite/assets/chat/`: plain
-JavaScript and CSS, no external requests). Analysts type a question; the answer is shown as text with the
-citations as links to the cited headings, and refusals as an escalation notice. Plan:
-[plans/chat-panel.md](plans/chat-panel.md).
+`pipelines/infra.yml` deploys `infra/main.bicep`: offline build, lint and template tests on pull requests;
+*what-if* on `main`, published as an artifact; deployment after approval on the `soc-playbooks-infra`
+environment by the subscription owner; then the content pipeline's preflight (F1–F9) against the result.
 
-- **Authentication.** The site and the agent are different origins. The panel reads an access token for the
-  agent's audience from the site's own `/.auth/me` (App Service token store; the site's sign-in requests the
-  scope `api://<client id>/user_impersonation`) and calls `POST {chat.agentEndpoint}/api/ask` with
-  `Authorization: Bearer`. The agent's CORS setting allows the site's origin only, without credentials. The
-  token is kept in memory; on a 401 the panel calls `/.auth/refresh` once.
-- **Before enabling.** Whether App Service authentication on the agent accepts that token and lets the
-  CORS preflight through is a platform behaviour that must be confirmed in a test environment first
-  (plan step 1). `chat.enabled` stays false until then.
-- **Script injection.** A token readable by page scripts makes injected script a credential leak. F3 rejects
-  active content in playbooks, and every build sends a Content Security Policy: scripts only from the site and
-  Material's inline scripts by SHA-256 hash, connections only to the site and the agent, no framing.
-- **No content on the client.** Answers are rendered with `textContent`, never as HTML. Questions and answers
-  are not stored in the browser, and the panel sends no telemetry.
-- **Checks.** With chat enabled, F9 also verifies the site's token store and requested scope, and that the
-  agent's CORS allows exactly the site's origin without credentials.
+- **Identity.** A separate service connection with *Contributor* and *Role Based Access Control
+  Administrator* on the resource group, the latter limited by a condition to the roles the template assigns.
+  The content pipeline cannot change network, identity or service settings.
+- **Network.** `infra/network.bicep` is deployed by the network team into the virtual network's resource
+  group. The NSG on the endpoint subnet admits HTTPS only from the AVD session hosts, the pipeline agent and
+  the agent API's integration subnet, and network policies are enabled on the subnet so the NSG applies to the
+  private endpoints.
+- **The agent's index.** ARM replaces app settings as a whole. The pipeline reads the current
+  `Agent__LiveIndexName` and passes it to the deployment, so a redeployment does not undo F10.
+- **Entra.** The app registration, its scope and app role, and the assignments are created by the Entra
+  administrators (setup runbook outline in `infra/README.md`); the template takes the client ID.
+- **Policy.** Built-in definitions for local authentication on AI Search and Azure AI services, effect
+  *Audit* until the first clean compliance scan.
+- **Tests.** `tests/Infra.Tests.ps1` asserts in the compiled templates every setting the F9 checks verify.
 
 ## 5. Phase 2: incident triage (roadmap)
 
@@ -408,6 +434,8 @@ requires read-only Sentinel permissions, a separate evaluation set of synthetic 
 security review. It starts only after phase 1 passes its evaluation gate.
 
 ## 6. Deployment prerequisites
+
+The resources below are created by the templates in `infra/` (see 4.9), except where noted.
 
 - Self-hosted agent in the SOC virtual network, with the `privatelink.azurewebsites.net` private DNS
   zone linked to that network.
@@ -435,7 +463,6 @@ security review. It starts only after phase 1 passes its evaluation gate.
 - Heading anchors follow MkDocs IDs, which can differ from GitHub or Azure DevOps. With
   `build.validateAnchors` set to `warn`, a mismatched anchor fails the strict build.
 - Site search runs in the browser. The index size at 5,000 pages has not been measured.
-- F9 does not yet check the search and Azure OpenAI resources (public access, key authentication).
 - Availability and quota of the embedding model in Central US have not been verified.
 - F9b evaluates retrieval only until the agent API is deployed and `evaluation.agentEndpoint` is set. A keyword-only estimate over the sample set
   finds the expected page in the top 3 for 41 of 45 covered questions (0.911), just above the 0.9
