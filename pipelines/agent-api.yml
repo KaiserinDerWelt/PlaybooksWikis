@@ -1,0 +1,98 @@
+# REFERENCE ARCHITECTURE ONLY: this pipeline is not run from the portfolio repository.
+#
+# Agent API: test on every PR, deploy from main. Content releases (publish-playbooks.yml) do not
+# redeploy the agent, and agent releases do not rebuild the index: Agent__LiveIndexName is a slot
+# setting, so the swap changes the code and production stays on its index.
+# Requirements: as publish-playbooks.yml, plus Website Contributor on the agent app for the pipeline identity.
+
+trigger:
+  branches:
+    include: [main]
+  paths:
+    include: [agent/*, pipelines/agent-api.yml]
+
+pr:
+  branches:
+    include: [main]
+  paths:
+    include: [agent/*, pipelines/agent-api.yml]
+
+variables:
+  configPath: config/playbooksite.config.json
+  solution: agent/PlaybookAgent.sln
+  project: agent/src/PlaybookAgent/PlaybookAgent.csproj
+  dotnetVersion: 10.0.x
+
+stages:
+  - stage: Validate
+    displayName: Build and test
+    pool:
+      name: soc-playbooks-agents
+    jobs:
+      - job: Test
+        steps:
+          - checkout: self
+            fetchDepth: 1
+
+          - task: UseDotNet@2
+            displayName: .NET SDK $(dotnetVersion)
+            inputs:
+              packageType: sdk
+              version: $(dotnetVersion)
+
+          - script: dotnet test $(solution) --configuration Release --logger trx --results-directory $(Agent.TempDirectory)/tests
+            displayName: Unit and API tests (xUnit)
+
+          - task: PublishTestResults@2
+            displayName: Publish test results
+            condition: always()
+            inputs:
+              testResultsFormat: VSTest
+              testResultsFiles: $(Agent.TempDirectory)/tests/*.trx
+
+          - script: dotnet publish $(project) --configuration Release --output $(Build.ArtifactStagingDirectory)/agent
+            displayName: Publish
+
+          - task: ArchiveFiles@2
+            displayName: Package
+            inputs:
+              rootFolderOrFile: $(Build.ArtifactStagingDirectory)/agent
+              includeRootFolder: false
+              archiveType: zip
+              archiveFile: $(Build.ArtifactStagingDirectory)/agent-api.zip
+
+          - task: PublishPipelineArtifact@1
+            displayName: Publish package
+            inputs:
+              targetPath: $(Build.ArtifactStagingDirectory)/agent-api.zip
+              artifact: agent-api
+
+  - stage: Deploy
+    displayName: Deploy agent API
+    dependsOn: Validate
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), ne(variables['Build.Reason'], 'PullRequest'))
+    jobs:
+      - deployment: Deploy
+        pool:
+          name: soc-playbooks-agents
+        environment: soc-playbooks-prod      # same environment and exclusive lock as the content pipeline
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+                  fetchDepth: 1
+
+                - download: current
+                  artifact: agent-api
+
+                - task: AzurePowerShell@5
+                  displayName: Slot deploy, health check, swap
+                  inputs:
+                    azureSubscription: sc-soc-playbooks-wif
+                    ScriptType: InlineScript
+                    azurePowerShellVersion: LatestVersion
+                    pwsh: true
+                    Inline: |
+                      Import-Module ./src/PlaybookSite/PlaybookSite.psd1 -Force
+                      Publish-PlaybookAgent -ConfigPath '$(configPath)' -PackagePath '$(Pipeline.Workspace)/agent-api/agent-api.zip' -Confirm:$false

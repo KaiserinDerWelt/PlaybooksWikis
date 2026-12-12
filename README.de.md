@@ -16,7 +16,7 @@ Dieses Repository ist eine Referenzimplementierung. Nichts davon ist bereitgeste
 Repository läuft keine Pipeline. Die Inhalte unter `samples/` sind fiktiv und dürfen nicht als operative
 Handlungsanweisung verwendet werden.
 
-Die verlinkten Detaildokumente (Architektur, Aufgabendefinition, Agent-API) liegen nur auf Englisch vor.
+Die verlinkten Detaildokumente (Architektur, Aufgabendefinition, Agent-API, Feature-Pläne) liegen nur auf Englisch vor.
 
 ![Zielarchitektur](docs/images/target-architecture.png)
 
@@ -24,17 +24,19 @@ Die verlinkten Detaildokumente (Architektur, Aufgabendefinition, Agent-API) lieg
 
 | Pfad | Beschreibung |
 | --- | --- |
-| `src/PlaybookSite/` | PowerShell-Modul. Exportiert `Publish-PlaybookSite`, `Invoke-PlaybookRollback` und `ConvertTo-PlaybookSlug`. |
+| `src/PlaybookSite/` | PowerShell-Modul. Exportiert `Publish-PlaybookSite`, `Invoke-PlaybookRollback`, `Publish-PlaybookAgent` und `ConvertTo-PlaybookSlug`. |
 | `tests/PlaybookSite.Tests.ps1` | Pester-5-Testsuite: Unit-Tests für die reinen Funktionen sowie `Integration`-Tests, die die Beispieldaten offline bauen und die Fehlerfälle ausführen. |
 | `config/playbooksite.config.json` | Beispielkonfiguration. Azure-Werte sind `${VAR}`-Platzhalter, die aus Umgebungsvariablen aufgelöst werden. |
 | `config/negative-*.config.json` | Konfigurationen für die Fehlerfälle in `samples/negative/`. |
-| `pipelines/publish-playbooks.yml` | Azure-Pipelines-Definition: Offline-Validierung bei Pull Requests, Bereitstellung aus `main`. Nur als Referenz. |
+| `pipelines/publish-playbooks.yml` | Azure-Pipelines-Definition für die Inhalte: Offline-Validierung bei Pull Requests, Bereitstellung aus `main`. Nur als Referenz. |
+| `pipelines/agent-api.yml` | Azure-Pipelines-Definition für die Agent-API: Tests bei Pull Requests, Bereitstellung aus `main`. Wird nur durch Änderungen unter `agent/` ausgelöst. Nur als Referenz. |
 | `agent/` | Agent-API: ASP.NET Core auf .NET 10 mit xUnit-Tests. Siehe [agent/README.md](agent/README.md). |
 | `samples/playbooks/` | 50 fiktive Playbooks in 10 Kategorien, auf MITRE ATT&CK abgebildet und nach dem Lebenszyklus aus NIST SP 800-61 gegliedert. |
 | `samples/eval/` | Evaluierungsdatensatz für den Agenten: 60 Fragen in `golden-questions.jsonl`. |
 | `samples/negative/` | Eingaben, die einen Lauf abbrechen müssen: eingeschleuste Secrets und eine Namenskollision. |
 | `docs/architecture.md` | Architektur, Pipeline-Stufen, Agent-Design, betriebliche Anforderungen. |
 | `docs/task-definition.md` | Anforderungen, Abnahmekriterien, Risiken und Entscheidungsprotokoll. |
+| `docs/plans/` | Ein Plan pro Feature, verfasst vor der Umsetzung. |
 
 ## Pipeline im Überblick
 
@@ -55,7 +57,7 @@ Bericht geschrieben, auch bei fehlgeschlagenen.
 | F9 Preflight | Rein lesende Prüfung der Netzwerk-, Authentifizierungs- und Entra-Zuweisungseinstellungen |
 | F9a Index | Seiten nach Überschriften in Chunks zerlegen, neue oder geänderte Chunks einbetten, den Azure-AI-Search-Index des Releases aufbauen |
 | F9b Evaluate | Evaluierungsdatensatz gegen den neuen Index ausführen (und gegen die Agent-API, sobald konfiguriert); bei Unterschreiten eines Schwellenwerts abbrechen |
-| F10 Deploy | ZIP-Bereitstellung in den Staging-Slot, Smoke-Test, Slot-Tausch, Smoke-Test in Produktion |
+| F10 Deploy | ZIP-Bereitstellung in den Staging-Slot, Smoke-Test, Slot-Tausch, Smoke-Test in Produktion; Agent-API auf den Index des Releases umstellen; nicht mehr benötigte Release-Indizes löschen |
 | F11 Report | `report.json` und `report.md`; enthält niemals Seiteninhalte oder Secret-Werte |
 
 Details zu den Stufen und den Prüfungen von F9 stehen in [docs/architecture.md](docs/architecture.md).
@@ -105,7 +107,8 @@ Weitere Ausführungsmodi:
 | `Publish-PlaybookSite -ConfigPath <path> -StopAfter <stage>` | Hält nach der angegebenen Stufe an |
 | `Publish-PlaybookSite -ConfigPath <path>` | Vollständiger Lauf einschließlich Indexierung und Evaluierung; überspringt diese und die Bereitstellung, wenn Inhalt und Indexeinstellungen mit der Produktion übereinstimmen |
 | `Publish-PlaybookSite -ConfigPath <path> -Force` | Vollständiger Lauf; stellt auch bei unverändertem Inhalt bereit |
-| `Invoke-PlaybookRollback -ConfigPath <path>` | Tauscht den Staging-Slot (vorheriges Release) zurück in die Produktion |
+| `Invoke-PlaybookRollback -ConfigPath <path>` | Tauscht den Staging-Slot (vorheriges Release) zurück in die Produktion und stellt die Agent-API wieder auf den Index dieses Releases um |
+| `Publish-PlaybookAgent -ConfigPath <path> -PackagePath <zip>` | Stellt ein Paket der Agent-API im Staging-Slot des Agenten bereit, prüft die Erreichbarkeit und tauscht es in die Produktion |
 
 `-ReportPath` überschreibt den Speicherort des Berichts. Die Funktion gibt ein Objekt mit `Result`,
 `ContentHash`, `Errors`, `Warnings` und `ReportPath` zurück; `Result` ist einer der Werte
@@ -129,12 +132,25 @@ vorhanden sind.
 | `PLAYBOOK_SEARCH_ENDPOINT` | Azure-AI-Search-Endpunkt, `https://<service>.search.windows.net` |
 | `PLAYBOOK_OPENAI_ENDPOINT` | Azure-OpenAI-Endpunkt (Central US), `https://<resource>.openai.azure.com` |
 | `PLAYBOOK_EMBEDDING_DEPLOYMENT` | Name des Embedding-Modell-Deployments |
+| `PLAYBOOK_AGENT_APP_NAME` | Name der App-Service-App der Agent-API (siehe Abschnitt `agent` unten) |
 
 `AZURE_CLIENT_ID` wird für die App der App-Service-Authentifizierung nicht verwendet, weil die
 Azure-Identity-Bibliotheken diese Variable als Identität des aufrufenden Prozesses interpretieren.
 
-Der Abschnitt `evaluation` legt den Pfad zum Evaluierungsdatensatz, den Endpunkt der Agent-API und die
-Token-Zielgruppe (leer, bis die Agent-API bereitgestellt ist) sowie die Schwellenwerte für das Gate fest.
+Der Abschnitt `evaluation` legt den Pfad zum Evaluierungsdatensatz, den Endpunkt der Agent-API (leer, bis
+die Agent-API bereitgestellt ist), die Token-Zielgruppe für Aufrufe des Agenten (`api://<client id>` der
+Entra-App der Website) sowie die Schwellenwerte für das Gate fest.
+
+Der Abschnitt `agent` legt die App der Agent-API und ihren Staging-Slot fest, wie lange F10 darauf wartet,
+dass der Agent den neuen Index meldet (`healthTimeoutSeconds`), und welche Frage aus dem
+Evaluierungsdatensatz F10 zur Bestätigung der Umstellung stellt (`smokeQuestionId`). Solange die
+Agent-API nicht bereitgestellt ist, `appName` auf eine leere Zeichenkette setzen: F10 überspringt die
+Umstellung dann mit einer Warnung. Ist `PLAYBOOK_AGENT_APP_NAME` nicht gesetzt, brechen Läufe mit
+Azure-Zugriff ab, wie bei jedem anderen Platzhalter.
+
+Pipeline-Läufe dürfen sich nicht überschneiden: Auf der Umgebung `soc-playbooks-prod` eine exklusive
+Sperre (Exclusive Lock) einrichten, damit die Bereinigung keinen Index löscht, den ein anderer Lauf noch
+evaluiert.
 
 Funde des Secret-Scans lassen sich einzeln unterdrücken, indem ihr Fingerabdruck (im Bericht angegeben)
 in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalarm bestätigt hat.
@@ -144,9 +160,11 @@ in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalar
 | Element | Stand |
 | --- | --- |
 | Modul, Stufen F1 bis F11 | Implementiert; noch nicht gegen Azure ausgeführt |
-| Pester-Tests | Implementiert; 71 Tests erfolgreich |
-| Agent-API | Implementiert; 32 xUnit-Tests erfolgreich; wird von der Pipeline noch nicht gebaut oder bereitgestellt |
-| Indexwechsel des Agenten und Bereinigung alter Indizes (F10), Chat-Panel der Website | Nicht begonnen |
+| Pester-Tests | Implementiert; 95 Tests erfolgreich |
+| Agent-API | Implementiert; 33 xUnit-Tests erfolgreich; noch nicht bereitgestellt |
+| Pipeline der Agent-API (`agent-api.yml`) | Verfasst (nur als Referenz) |
+| Indexwechsel des Agenten und Bereinigung alter Indizes (F10) | Implementiert; noch nicht gegen Azure ausgeführt |
+| Chat-Panel der Website | Nicht begonnen |
 | Architektur und Aufgabendefinition | Verfasst |
 | Beispiel-Playbooks (50) und Evaluierungsdatensatz (60 Fragen) | Abgeschlossen; die Beispieldaten bauen offline fehlerfrei |
 | Suchindexierung (F9a) | Implementiert; noch nicht gegen Azure ausgeführt |

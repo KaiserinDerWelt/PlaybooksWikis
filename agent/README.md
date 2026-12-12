@@ -4,7 +4,8 @@ ASP.NET Core minimal API (.NET 10) that answers analyst questions from the playb
 the page and heading each answer is based on. It is the agent described in
 [docs/architecture.md §4](../docs/architecture.md#4-question-answering-agent-phase-1).
 
-Not yet deployed. The publishing pipeline does not build or deploy it yet.
+Released by [`pipelines/agent-api.yml`](../pipelines/agent-api.yml), separately from the playbook content.
+Not yet run against Azure.
 
 ## Layout
 
@@ -36,7 +37,7 @@ handling and telemetry content.
 | Method and path | Description |
 | --- | --- |
 | `POST /api/ask` | Answers a question. Request and response format: [docs/architecture.md §4.5](../docs/architecture.md#45-agent-api-contract-used-by-f9b) |
-| `GET /api/health` | Returns `{"status":"ok"}` |
+| `GET /api/health` | Returns `{"status":"ok","index":"<LiveIndexName>"}`; the pipeline uses the index to confirm a restarted app answers from the expected index |
 
 | Status | Meaning |
 | --- | --- |
@@ -54,7 +55,7 @@ start if a required setting is missing.
 | Setting | Required | Default | Description |
 | --- | --- | --- | --- |
 | `SearchEndpoint` | Yes | | `https://<service>.search.windows.net` |
-| `LiveIndexName` | Yes | | Index analysts are answered from; set by the pipeline after each release |
+| `LiveIndexName` | Yes | | Index analysts are answered from. Written by the content pipeline (F10) after each release; must be a slot setting |
 | `OpenAIEndpoint` | Yes | | `https://<resource>.openai.azure.com` (Central US) |
 | `ChatDeployment` | Yes | | Chat model deployment name |
 | `EmbeddingDeployment` | Yes | | Must be the deployment the pipeline indexes with |
@@ -77,6 +78,25 @@ Callers are authenticated by App Service authentication with the same Entra app 
 reads the caller's object ID from the `X-MS-CLIENT-PRINCIPAL-ID` header that App Service authentication
 sets, and rejects requests without it. Do not run the app without App Service authentication in front of
 it. Setup for the pipeline identity is in [docs/architecture.md §4.6](../docs/architecture.md#46-pipeline-access-to-the-agent-api).
+
+## Deployment
+
+`pipelines/agent-api.yml` triggers on changes under `agent/`. It runs `dotnet test` on pull requests and on
+`main`. From `main` it runs `dotnet publish -c Release`, zips the output and calls `Publish-PlaybookAgent`
+from the `PlaybookSite` module:
+
+```powershell
+Publish-PlaybookAgent -ConfigPath ./config/playbooksite.config.json -PackagePath ./agent.zip
+```
+
+The function deploys the package to the agent app's staging slot (`agent.slot` in the configuration),
+waits for `/api/health` on the slot, swaps the slot into production and checks production health.
+
+`Agent__LiveIndexName` must be marked as a slot setting (deployment slot setting) on the agent app. The
+swap then moves the code but not the index: production keeps the index the content pipeline set. The
+content pipeline's F9 check 14 verifies this. Index switching after a content release, and switching back
+on rollback, are described in
+[docs/architecture.md §3.3](../docs/architecture.md#33-deployment-f10).
 
 ## Running locally
 

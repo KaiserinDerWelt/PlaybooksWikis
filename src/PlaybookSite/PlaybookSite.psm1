@@ -16,7 +16,7 @@
       F9  Preflight         Test-PlaybookPreflight
       F9a Index             Publish-PlaybookSearchIndex (when search.enabled)
       F9b Evaluate          Invoke-PlaybookEvaluation (when search.enabled)
-      F10 Deploy            Invoke-PlaybookDeploy
+      F10 Deploy            Invoke-PlaybookZipDeploy, Switch-PlaybookAgentIndex, Remove-PlaybookStaleIndexes
       F11 Report            Write-PlaybookReport (always runs)
 
     Design rules:
@@ -37,6 +37,7 @@ $script:GraphResource = 'https://graph.microsoft.com/'
 $script:SearchResource = 'https://search.azure.com'
 $script:CognitiveResource = 'https://cognitiveservices.azure.com'
 $script:SearchSchemaVersion = 1
+$script:AgentIndexSetting = 'Agent__LiveIndexName'
 
 foreach ($assembly in 'System.IO.Compression', 'System.IO.Compression.ZipFile') {
     try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { Write-Verbose "Assembly $assembly already available." }
@@ -290,6 +291,12 @@ function Read-PlaybookConfig {
             agentAudience = ''                 # Entra token audience of the agent API, for example api://<client id>
             thresholds    = @{ top3Recall = 0.9; citationRate = 0.9; refusalRate = 1.0; injectionRate = 1.0; medianLatencySeconds = 8 }
         }
+        agent      = @{
+            appName              = ''          # empty: no agent API deployed; F10 skips the index switch
+            slot                 = 'staging'
+            healthTimeoutSeconds = 180
+            smokeQuestionId      = 'Q001'      # covered evaluation question asked after each switch
+        }
     }
     $config = Merge-PlaybookHashtable -Default $defaults -Override $raw
     $config = Expand-PlaybookConfigVariables -Value $config
@@ -334,6 +341,7 @@ function Read-PlaybookConfig {
     }
     if ([double]$config.evaluation.thresholds.medianLatencySeconds -le 0) { throw 'evaluation.thresholds.medianLatencySeconds must be positive.' }
     if ($config.evaluation.agentEndpoint -and -not $config.evaluation.agentAudience) { throw 'evaluation.agentAudience is required when evaluation.agentEndpoint is set.' }
+    if ([int]$config.agent.healthTimeoutSeconds -lt 10) { throw 'agent.healthTimeoutSeconds must be at least 10.' }
 
     $config['configPath'] = $configFile
     return $config
@@ -378,6 +386,11 @@ function Assert-PlaybookAzureConfig {
             $section, $name = $key.Split('.')
             if ([string]::IsNullOrWhiteSpace([string]$Config[$section][$name])) { throw "$key is required when search.enabled is true." }
         }
+    }
+    if ($Config.ContainsKey('agent') -and $Config.agent.appName) {
+        $sections += 'agent'
+        if (-not $Config.evaluation.agentAudience) { throw 'evaluation.agentAudience is required when agent.appName is set: F10 calls the agent with a token for that audience.' }
+        if ($Config.agent.slot -eq 'production') { throw 'agent.slot must be a staging slot, not production.' }
     }
     $unresolved = @(foreach ($section in $sections) {
             foreach ($key in $Config[$section].Keys) {
@@ -1232,6 +1245,27 @@ function Test-PlaybookPreflight {
         }
     }
 
+    if ($Config.ContainsKey('agent') -and $Config.agent.appName) {
+        $agentAzure = Get-PlaybookAgentAzure -Config $Config
+        $agentPath = Get-PlaybookSitePath -Azure $agentAzure
+        $agentSite = Invoke-PlaybookArmGet -Path $agentPath -AllowNotFound
+        & $add 'Agent app exists in the SOC resource group' ($null -ne $agentSite) $agentPath
+        if ($agentSite) {
+            $agentHttps = [bool](Get-PlaybookValue $agentSite 'properties.httpsOnly')
+            & $add 'Agent app HTTPS only' $agentHttps "httpsOnly=$agentHttps"
+            $agentAuth = Invoke-PlaybookArmGet -Path "$agentPath/config/authsettingsV2" -AllowNotFound
+            $agentAuthOn = [bool](Get-PlaybookValue $agentAuth 'properties.platform.enabled') -and
+                [bool](Get-PlaybookValue $agentAuth 'properties.globalValidation.requireAuthentication')
+            $agentClientId = Get-PlaybookValue $agentAuth 'properties.identityProviders.azureActiveDirectory.registration.clientId'
+            & $add 'Agent app requires authentication with the site''s Entra app' ($agentAuthOn -and $agentClientId -eq $azure.clientId) "required=$agentAuthOn, clientId=$agentClientId"
+            $identity = [string](Get-PlaybookValue $agentSite 'identity.type')
+            & $add 'Agent app has a system-assigned managed identity' ($identity -match 'SystemAssigned') "identity=$identity"
+            $slotNames = Invoke-PlaybookArmGet -Path "$agentPath/config/slotConfigNames" -AllowNotFound
+            $sticky = @(Get-PlaybookValue $slotNames 'properties.appSettingNames') -contains $script:AgentIndexSetting
+            & $add "$($script:AgentIndexSetting) is a slot setting on the agent app" $sticky ''
+        }
+    }
+
     return $checks.ToArray()
 }
 
@@ -1755,9 +1789,13 @@ function Search-PlaybookIndex {
 
 function Invoke-PlaybookAgentQuestion {
     <# Sends one question to the agent API (contract in docs/architecture.md section 4.5). Returns the response and the latency. #>
-    param([Parameter(Mandatory)][hashtable]$Evaluation, [Parameter(Mandatory)][string]$Question, [Parameter(Mandatory)][string]$IndexName)
+    param([Parameter(Mandatory)][hashtable]$Evaluation, [Parameter(Mandatory)][string]$Question, [string]$IndexName)
     $uri = "$($Evaluation.agentEndpoint.TrimEnd('/'))/api/ask"
-    $r = Invoke-PlaybookServiceRequest -Method POST -Uri $uri -TokenResource $Evaluation.agentAudience -Body ([ordered]@{ question = $Question; index = $IndexName; evaluation = $true })
+    # Without an index the agent answers from its live index, as it does for analysts.
+    $body = [ordered]@{ question = $Question }
+    if ($IndexName) { $body.index = $IndexName }
+    $body.evaluation = $true
+    $r = Invoke-PlaybookServiceRequest -Method POST -Uri $uri -TokenResource $Evaluation.agentAudience -Body $body
     return [pscustomobject]@{ StatusCode = $r.StatusCode; Body = $(if ($r.StatusCode -lt 400) { $r.Body }); LatencyMs = $r.Milliseconds }
 }
 
@@ -1812,6 +1850,22 @@ function Invoke-PlaybookEvaluation {
 
 #region ---------- F10 Deploy ----------
 
+function Invoke-PlaybookArm {
+    <# ARM request through the Az context. Returns the parsed body, or $null for an empty one. #>
+    param(
+        [Parameter(Mandatory)][ValidateSet('GET', 'PUT', 'POST', 'DELETE')][string]$Method,
+        [Parameter(Mandatory)][string]$Path,
+        $Body,
+        [string]$ApiVersion = '2024-04-01'
+    )
+    $params = @{ Method = $Method; Path = "$($Path)?api-version=$ApiVersion"; ErrorAction = 'Stop' }
+    if ($null -ne $Body) { $params.Payload = ($Body | ConvertTo-Json -Depth 20 -Compress) }
+    $response = Invoke-AzRestMethod @params
+    if ($response.StatusCode -ge 400) { throw "ARM $Method $Path returned $($response.StatusCode)." }
+    if ($response.Content) { return ($response.Content | ConvertFrom-Json -Depth 20 -AsHashtable) }
+    return $null
+}
+
 function Invoke-PlaybookZipDeploy {
     param([Parameter(Mandatory)][hashtable]$Azure, [Parameter(Mandatory)][string]$ZipPath, [Parameter(Mandatory)][string]$Slot)
     $scmHost = Get-PlaybookHostName -Azure $Azure -Slot $Slot -Scm
@@ -1857,6 +1911,223 @@ function Test-PlaybookSmoke {
             Detail = "HTTP $($anonymous.StatusCode)"
         })
     return $checks.ToArray()
+}
+
+function Get-PlaybookAgentAzure {
+    <# The azure settings with the agent app's name and slot: the agent app lives in the site's resource group. #>
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $agentAzure = $Config.azure.Clone()
+    $agentAzure.appName = $Config.agent.appName
+    $agentAzure.slot = $Config.agent.slot
+    return $agentAzure
+}
+
+function Get-PlaybookAgentEndpoint {
+    param([Parameter(Mandatory)][hashtable]$Config, [string]$Slot = 'production')
+    return "https://$(Get-PlaybookHostName -Azure (Get-PlaybookAgentAzure -Config $Config) -Slot $Slot)"
+}
+
+function Get-PlaybookAppSettings {
+    param([Parameter(Mandatory)][hashtable]$Azure, [string]$Slot = 'production')
+    $result = Invoke-PlaybookArm -Method POST -Path "$(Get-PlaybookSitePath -Azure $Azure -Slot $Slot)/config/appsettings/list"
+    $settings = Get-PlaybookValue $result 'properties'
+    if ($null -eq $settings) { return @{} }
+    return $settings
+}
+
+function Get-PlaybookAgentIndex {
+    <# The index the production agent answers analysts from (Agent__LiveIndexName), or $null if unset. #>
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $settings = Get-PlaybookAppSettings -Azure (Get-PlaybookAgentAzure -Config $Config)
+    if ($settings.ContainsKey($script:AgentIndexSetting)) { return [string]$settings[$script:AgentIndexSetting] }
+    return $null
+}
+
+function Set-PlaybookAgentIndex {
+    <#
+        Sets Agent__LiveIndexName on the production agent app. ARM replaces the whole settings collection,
+        so every other setting is written back unchanged. App Service restarts the app.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$IndexName)
+    $agentAzure = Get-PlaybookAgentAzure -Config $Config
+    $settings = Get-PlaybookAppSettings -Azure $agentAzure
+    $updated = @{}
+    foreach ($key in $settings.Keys) { $updated[$key] = $settings[$key] }
+    $updated[$script:AgentIndexSetting] = $IndexName
+    if ($PSCmdlet.ShouldProcess("$($agentAzure.appName): $($script:AgentIndexSetting) = $IndexName", 'Set app setting')) {
+        $null = Invoke-PlaybookArm -Method PUT -Path "$(Get-PlaybookSitePath -Azure $agentAzure)/config/appsettings" -Body @{ properties = $updated }
+    }
+}
+
+function Wait-PlaybookAgentIndex {
+    <#
+        Polls the agent's /api/health with the pipeline's token until it answers (and, with -IndexName, reports
+        that index) or the timeout passes. Connection errors while the app restarts count as not ready.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Endpoint,
+        [Parameter(Mandatory)][string]$Audience,
+        [string]$IndexName,
+        [int]$TimeoutSeconds = 180,
+        [int]$IntervalSeconds = 5
+    )
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $last = 'no response'
+    while ($true) {
+        try {
+            $r = Invoke-PlaybookServiceRequest -Method GET -Uri "$($Endpoint.TrimEnd('/'))/api/health" -TokenResource $Audience -MaxAttempts 1
+            $reported = if ($r.Body) { [string]$r.Body.index } else { '' }
+            $last = "HTTP $($r.StatusCode), index '$reported'"
+            if ($r.StatusCode -eq 200 -and (-not $IndexName -or $reported -eq $IndexName)) {
+                return [pscustomobject]@{ Passed = $true; Detail = $last; Seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 1) }
+            }
+        }
+        catch { $last = $_.Exception.Message }
+        if ($timer.Elapsed.TotalSeconds + $IntervalSeconds -gt $TimeoutSeconds) { break }
+        Start-Sleep -Seconds $IntervalSeconds
+    }
+    return [pscustomobject]@{ Passed = $false; Detail = "Not ready after $TimeoutSeconds s: $last"; Seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 1) }
+}
+
+function Get-PlaybookSmokeQuestion {
+    <# The covered evaluation question (agent.smokeQuestionId) used to check the agent after a switch. #>
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $id = $Config.agent.smokeQuestionId
+    $question = @(Read-PlaybookEvaluationSet -Path $Config.evaluation.questionsPath) | Where-Object { $_.id -eq $id } | Select-Object -First 1
+    if (-not $question) { throw "agent.smokeQuestionId '$id' is not in the evaluation set." }
+    if ($question.group -ne 'covered') { throw "agent.smokeQuestionId '$id' must be a covered question; it is '$($question.group)'." }
+    return $question
+}
+
+function Test-PlaybookAgentSmoke {
+    <# Asks one covered question of the live index; passes if the answer is not refused and cites the expected page. #>
+    param([Parameter(Mandatory)][string]$Endpoint, [Parameter(Mandatory)][string]$Audience, [Parameter(Mandatory)][hashtable]$Question)
+    $response = Invoke-PlaybookAgentQuestion -Evaluation @{ agentEndpoint = $Endpoint; agentAudience = $Audience } -Question $Question.question
+    $grade = Test-PlaybookAgentAnswer -Question $Question -Response $response.Body
+    $passed = $response.StatusCode -eq 200 -and $grade.Passed -and -not $grade.Refused -and $grade.CitesExpected
+    return [pscustomobject]@{
+        QuestionId = $Question.id
+        Passed     = $passed
+        Detail     = "HTTP $($response.StatusCode), refused=$($grade.Refused), cites $($Question.expected_page)=$($grade.CitesExpected), $($response.LatencyMs) ms"
+    }
+}
+
+function Switch-PlaybookAgentIndex {
+    <#
+        Points the production agent at -IndexName: compare, set, wait for health to report it, smoke test.
+        A reconciliation: does nothing when the agent already uses the index. Never throws for an expected
+        failure; returns Status 'Failed' with Detail instead, so the caller can report both releases.
+    #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$IndexName)
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $current = Get-PlaybookAgentIndex -Config $Config
+    $result = [ordered]@{ Status = $null; From = $current; To = $IndexName; Detail = ''; Health = $null; Smoke = $null; Seconds = 0 }
+    $finish = { param($status, $detail) $result.Status = $status; $result.Detail = $detail; $result.Seconds = [Math]::Round($timer.Elapsed.TotalSeconds, 1); return $result }
+
+    if ($current -eq $IndexName) { return (& $finish 'AlreadyCurrent' '') }
+    $exists = Invoke-PlaybookSearchRequest -Search $Config.search -Method GET -Path "/indexes/$IndexName" -Allow 404
+    if ($exists.StatusCode -eq 404) { return (& $finish 'Failed' "Index '$IndexName' does not exist on the search service.") }
+    $question = Get-PlaybookSmokeQuestion -Config $Config
+    if (-not $PSCmdlet.ShouldProcess("$($Config.agent.appName): answer from index $IndexName (was $current)", 'Switch agent index')) {
+        return (& $finish 'WhatIf' '')
+    }
+
+    Set-PlaybookAgentIndex -Config $Config -IndexName $IndexName -Confirm:$false
+    $endpoint = Get-PlaybookAgentEndpoint -Config $Config
+    $audience = $Config.evaluation.agentAudience
+    $result.Health = Wait-PlaybookAgentIndex -Endpoint $endpoint -Audience $audience -IndexName $IndexName -TimeoutSeconds ([int]$Config.agent.healthTimeoutSeconds)
+    if (-not $result.Health.Passed) { return (& $finish 'Failed' "Health check: $($result.Health.Detail)") }
+    $result.Smoke = Test-PlaybookAgentSmoke -Endpoint $endpoint -Audience $audience -Question $question
+    if (-not $result.Smoke.Passed) { return (& $finish 'Failed' "Smoke question $($result.Smoke.QuestionId): $($result.Smoke.Detail)") }
+    return (& $finish 'Switched' '')
+}
+
+function Get-PlaybookIndexesToDelete {
+    <#
+        Release indexes to delete: names of the form <prefix>-<12 hex> that are neither the live index nor in -Keep.
+        Returns nothing if the live index is not among -Names, because then the inputs cannot be trusted.
+    #>
+    param(
+        [Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Names,
+        [Parameter(Mandatory)][string]$Prefix,
+        [Parameter(Mandatory)][string]$LiveIndexName,
+        [AllowEmptyCollection()][string[]]$Keep = @()
+    )
+    if ($Names -notcontains $LiveIndexName) { return @() }
+    $pattern = "^$([regex]::Escape($Prefix))-[0-9a-f]{12}$"
+    $protected = @($LiveIndexName) + @($Keep | Where-Object { $_ })
+    return @($Names | Where-Object { $_ -cmatch $pattern -and $_ -notin $protected } | Sort-Object)
+}
+
+function Remove-PlaybookStaleIndexes {
+    <# Deletes release indexes other than the live and kept ones. A failed deletion is reported, not thrown. #>
+    [CmdletBinding(SupportsShouldProcess)]
+    param([Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$LiveIndexName, [string[]]$Keep = @())
+    $search = $Config.search
+    $listing = Invoke-PlaybookSearchRequest -Search $search -Method GET -Path '/indexes?$select=name'
+    $names = @(@(Get-PlaybookValue $listing.Body 'value') | ForEach-Object { [string]$_.name })
+    $toDelete = @(Get-PlaybookIndexesToDelete -Names $names -Prefix $search.indexPrefix -LiveIndexName $LiveIndexName -Keep $Keep)
+    $result = [ordered]@{
+        Status  = if ($names -notcontains $LiveIndexName) { 'LiveIndexMissing' } else { 'Done' }
+        Kept    = @(@($LiveIndexName) + @($Keep | Where-Object { $_ -and $names -contains $_ }) | Select-Object -Unique)
+        Deleted = [System.Collections.Generic.List[string]]::new()
+        Failed  = [System.Collections.Generic.List[object]]::new()
+    }
+    foreach ($name in $toDelete) {
+        if (-not $PSCmdlet.ShouldProcess("$($search.endpoint) index $name", 'Delete search index')) { continue }
+        try {
+            $null = Invoke-PlaybookSearchRequest -Search $search -Method DELETE -Path "/indexes/$name" -Allow 404
+            $result.Deleted.Add($name)
+        }
+        catch { $result.Failed.Add([pscustomobject]@{ Index = $name; Error = $_.Exception.Message }) }
+    }
+    return $result
+}
+
+function Invoke-PlaybookAgentRelease {
+    <#
+        Deploy-stage steps after the site is in production: switch the agent to the release's index, then
+        delete stale release indexes. Adds errors and warnings to the run context.
+    #>
+    param([Parameter(Mandatory)]$Context, [Parameter(Mandatory)][hashtable]$Config, [Parameter(Mandatory)][string]$IndexName, [string]$Stage = 'Deploy')
+    $keep = @()
+    if (-not $Config.agent.appName) {
+        Add-PlaybookIssue -Context $Context -Level Warning -Stage $Stage -Code 'AgentNotConfigured' -Message 'agent.appName is not set: no agent index switch.'
+        $Context.AgentSwitch = [ordered]@{ Status = 'NotConfigured' }
+    }
+    else {
+        $switch = Switch-PlaybookAgentIndex -Config $Config -IndexName $IndexName -Confirm:$false
+        $Context.AgentSwitch = $switch
+        $line = "  Agent index: $($switch.Status)"
+        if ($switch.Status -eq 'Switched') { $line += " from $(Get-PlaybookValue $switch 'From') to $(Get-PlaybookValue $switch 'To') in $(Get-PlaybookValue $switch 'Seconds') s" }
+        Write-Host $line
+        if ($switch.Status -eq 'Failed') {
+            Add-PlaybookIssue -Context $Context -Level Error -Stage $Stage -Code 'AgentSwitchFailed' -Message ("The site is on the release with index '$IndexName'; " +
+                "the agent was on '$($switch.From)'. $($switch.Detail) Re-run the pipeline to retry the switch, or run Invoke-PlaybookRollback.")
+            return
+        }
+        $keep += $switch.To
+    }
+
+    try {
+        $rollback = Get-PlaybookDeployedManifest -Azure $Config.azure -Slot $Config.azure.slot
+        if ($rollback -and $rollback.Contains('searchIndex')) { $keep += $rollback.searchIndex }
+        $cleanup = Remove-PlaybookStaleIndexes -Config $Config -LiveIndexName $IndexName -Keep $keep -Confirm:$false
+        $Context.IndexCleanup = $cleanup
+        Write-Host "  Index clean-up: kept $($cleanup.Kept -join ', '); deleted $($cleanup.Deleted.Count)"
+        if ($cleanup.Status -eq 'LiveIndexMissing') {
+            Add-PlaybookIssue -Context $Context -Level Warning -Stage $Stage -Code 'IndexCleanupSkipped' -Message "The live index '$IndexName' is not on the search service; nothing was deleted."
+        }
+        foreach ($f in $cleanup.Failed) {
+            Add-PlaybookIssue -Context $Context -Level Warning -Stage $Stage -Code 'IndexCleanupFailed' -Message "Index '$($f.Index)' was not deleted: $($f.Error)"
+        }
+    }
+    catch {
+        $Context.IndexCleanup = [ordered]@{ Status = 'Failed' }
+        Add-PlaybookIssue -Context $Context -Level Warning -Stage $Stage -Code 'IndexCleanupFailed' -Message "Index clean-up failed: $($_.Exception.Message)"
+    }
 }
 
 #endregion
@@ -1905,6 +2176,8 @@ function Write-PlaybookReport {
         index       = $Context.Index
         evaluation  = $Context.Evaluation
         deployment  = $Context.Deployment
+        agentSwitch = $Context.AgentSwitch
+        indexCleanup = $Context.IndexCleanup
         errors      = $Context.Errors
         warnings    = $Context.Warnings
         findings    = $Context.Findings
@@ -1962,6 +2235,30 @@ function Write-PlaybookReport {
         if ($missed.Count -gt 0) { $md.Add(''); $md.Add("Expected page not in the top 3: $($missed -join ', ').") }
         $failed = @($Context.Evaluation.Results | Where-Object { $_.Passed -eq $false } | ForEach-Object Id)
         if ($failed.Count -gt 0) { $md.Add(''); $md.Add("Agent answers failing their rules: $($failed -join ', ').") }
+    }
+    if ($Context.AgentSwitch -or $Context.IndexCleanup) {
+        $md.Add('')
+        $md.Add('## Agent and indexes')
+        $md.Add('')
+        $a = $Context.AgentSwitch
+        if ($a) {
+            $from = Get-PlaybookValue $a 'From'
+            $to = Get-PlaybookValue $a 'To'
+            $line = switch (Get-PlaybookValue $a 'Status') {
+                'Switched' { "Agent switched from ``$from`` to ``$to`` in $(Get-PlaybookValue $a 'Seconds') s; smoke question $(Get-PlaybookValue $a 'Smoke.QuestionId') passed." }
+                'AlreadyCurrent' { "Agent already answers from ``$to``." }
+                'NotConfigured' { 'No agent configured (agent.appName is empty).' }
+                default { "Agent switch $(Get-PlaybookValue $a 'Status'): from ``$from`` to ``$to``. $(Get-PlaybookValue $a 'Detail')" }
+            }
+            $md.Add("- $line")
+        }
+        $c = $Context.IndexCleanup
+        if ($c -and $c.Contains('Kept') -and $c.Contains('Deleted')) {
+            $kept = @($c.Kept | ForEach-Object { '`' + $_ + '`' }) -join ', '
+            $deleted = if (@($c.Deleted).Count) { @($c.Deleted | ForEach-Object { '`' + $_ + '`' }) -join ', ' } else { 'none' }
+            $md.Add("- Indexes kept: $kept. Deleted: $deleted.")
+        }
+        elseif ($c) { $md.Add("- Index clean-up: $($c.Status).") }
     }
     if ($Context.Preflight) {
         $md.Add('')
@@ -2036,6 +2333,8 @@ function Publish-PlaybookSite {
         Index        = $null
         Evaluation   = $null
         Deployment   = $null
+        AgentSwitch  = $null
+        IndexCleanup = $null
     }
 
     # Effective last stage: -Offline stops after Build, -WhatIf after Diff (as in the task definition).
@@ -2211,13 +2510,12 @@ function Publish-PlaybookSite {
                     }
                 }
                 'Deploy' {
+                    $azure = $config.azure
                     if ($ctx.Diff.NoChanges -and -not $Force) {
                         Write-Host '  Content hash matches production: nothing to deploy.'
                         $ctx.Deployment = [ordered]@{ Status = 'Skipped'; Reason = 'NoChanges' }
-                        break
                     }
-                    $azure = $config.azure
-                    if ($PSCmdlet.ShouldProcess("$($azure.appName) (slot $($azure.slot), then swap to production)", 'Deploy playbook site')) {
+                    elseif ($PSCmdlet.ShouldProcess("$($azure.appName) (slot $($azure.slot), then swap to production)", 'Deploy playbook site')) {
                         $zip = Invoke-PlaybookZipDeploy -Azure $azure -ZipPath $ctx.Paths.Zip -Slot $azure.slot
                         $smoke = @(Test-PlaybookSmoke -Azure $azure -Slot $azure.slot -ExpectedHash $ctx.Manifest.contentHash)
                         $ctx.Deployment = [ordered]@{ Status = 'DeployedToSlot'; KuduDeploymentId = $zip.DeploymentId; SlotChecks = $smoke }
@@ -2237,6 +2535,13 @@ function Publish-PlaybookSite {
                                 -Message "$($c.Check). $($c.Detail) Run Invoke-PlaybookRollback to swap back."
                         }
                     }
+                    else { break }
+
+                    # The agent follows the site only once the site is verified in production. On an unchanged
+                    # release this still runs, which repairs an agent left behind by an earlier failed run.
+                    if ($ctx.Errors.Count -gt $errorsBefore) { break }
+                    if (-not $config.search.enabled) { break }
+                    Invoke-PlaybookAgentRelease -Context $ctx -Config $config -IndexName $ctx.Manifest.searchIndex -Stage $stage
                 }
             }
 
@@ -2299,9 +2604,60 @@ function Invoke-PlaybookRollback {
         $checks = @(Test-PlaybookSmoke -Azure $azure -Slot 'production' -ExpectedHash $slotManifest.contentHash)
         $checks | Format-Table -AutoSize | Out-String | Write-Host
         if (@($checks | Where-Object { -not $_.Passed }).Count -gt 0) { throw 'Rollback swap completed but production checks failed.' }
+
+        # Keep the agent on the same release as the site.
+        if ($config.search.enabled -and $config.agent.appName -and $slotManifest.Contains('searchIndex')) {
+            $switch = Switch-PlaybookAgentIndex -Config $config -IndexName $slotManifest.searchIndex -Confirm:$false
+            Write-Host "Agent index: $($switch.Status) $($switch.Detail)"
+            if ($switch.Status -eq 'Failed') {
+                throw "The site was rolled back, but the agent was not switched to '$($slotManifest.searchIndex)' (it uses '$($switch.From)'). $($switch.Detail)"
+            }
+        }
     }
+}
+
+function Publish-PlaybookAgent {
+    <#
+    .SYNOPSIS
+        Deploys an agent API package: zip deploy to the agent's staging slot, health check, swap, production health check.
+    .DESCRIPTION
+        Agent__LiveIndexName must be a slot setting (F9 check 14), so the swap changes the code and leaves
+        production on its index. The production check confirms that the index it reports is unchanged.
+    .PARAMETER ConfigPath
+        Path to the JSON config file. Uses azure.* for the subscription and resource group, and agent.* for the app.
+    .PARAMETER PackagePath
+        Zip of the dotnet publish output.
+    #>
+    [CmdletBinding(SupportsShouldProcess, ConfirmImpact = 'Medium')]
+    param([Parameter(Mandatory)][string]$ConfigPath, [Parameter(Mandatory)][string]$PackagePath)
+
+    $config = Read-PlaybookConfig -Path $ConfigPath
+    if (-not $config.agent.appName) { throw 'agent.appName is not set.' }
+    Assert-PlaybookAzureConfig -Config $config
+    Assert-PlaybookAzureModules
+    if (-not (Test-Path -LiteralPath $PackagePath -PathType Leaf)) { throw "Package '$PackagePath' not found." }
+    $agentAzure = Get-PlaybookAgentAzure -Config $config
+    $audience = $config.evaluation.agentAudience
+    $timeout = [int]$config.agent.healthTimeoutSeconds
+
+    if (-not $PSCmdlet.ShouldProcess("$($agentAzure.appName) (slot $($agentAzure.slot), then swap to production)", 'Deploy agent API')) { return }
+    $liveIndex = Get-PlaybookAgentIndex -Config $config
+    $zip = Invoke-PlaybookZipDeploy -Azure $agentAzure -ZipPath (Resolve-Path -LiteralPath $PackagePath).ProviderPath -Slot $agentAzure.slot
+    $slotHealth = Wait-PlaybookAgentIndex -Endpoint (Get-PlaybookAgentEndpoint -Config $config -Slot $agentAzure.slot) -Audience $audience -TimeoutSeconds $timeout
+    Write-Host "Slot '$($agentAzure.slot)': $($slotHealth.Detail)"
+    if (-not $slotHealth.Passed) { throw "The agent on slot '$($agentAzure.slot)' is not healthy; production was not changed. $($slotHealth.Detail)" }
+
+    Switch-AzWebAppSlot -ResourceGroupName $agentAzure.resourceGroup -Name $agentAzure.appName `
+        -SourceSlotName $agentAzure.slot -DestinationSlotName 'production' -ErrorAction Stop | Out-Null
+    $productionHealth = Wait-PlaybookAgentIndex -Endpoint (Get-PlaybookAgentEndpoint -Config $config) -Audience $audience -IndexName $liveIndex -TimeoutSeconds $timeout
+    Write-Host "Production: $($productionHealth.Detail)"
+    if (-not $productionHealth.Passed) {
+        throw ("The agent swap completed but production is not healthy on index '$liveIndex'. $($productionHealth.Detail) " +
+            "Swap back with Switch-AzWebAppSlot -ResourceGroupName $($agentAzure.resourceGroup) -Name $($agentAzure.appName) -SourceSlotName $($agentAzure.slot) -DestinationSlotName production.")
+    }
+    return [pscustomobject]@{ KuduDeploymentId = $zip.DeploymentId; LiveIndexName = $liveIndex; Result = 'Deployed' }
 }
 
 #endregion
 
-Export-ModuleMember -Function Publish-PlaybookSite, Invoke-PlaybookRollback, ConvertTo-PlaybookSlug
+Export-ModuleMember -Function Publish-PlaybookSite, Invoke-PlaybookRollback, Publish-PlaybookAgent, ConvertTo-PlaybookSlug
