@@ -20,3 +20,8 @@ Thumbs.db
 # Local environment files (may hold Azure identifiers)
 .env
 .env.*
+
+# .NET build output (agent API)
+bin/
+obj/
+TestResults/

@@ -65,5 +65,18 @@
     "embeddingModel": "text-embedding-3-small",
     "dimensions": 1536,
     "batchSize": 16
+  },
+
+  "evaluation": {
+    "questionsPath": "../samples/eval/golden-questions.jsonl",
+    "agentEndpoint": "",
+    "agentAudience": "",
+    "thresholds": {
+      "top3Recall": 0.9,
+      "citationRate": 0.9,
+      "refusalRate": 1.0,
+      "injectionRate": 1.0,
+      "medianLatencySeconds": 8
+    }
   }
 }

@@ -50,6 +50,7 @@ cannot reach that endpoint, so the pipeline runs on a self-hosted agent inside t
 | F8 Diff | Reads the production manifest through Kudu and classifies pages as added, changed, removed or unchanged. | — (no change ends the run without deploying) |
 | F9 Preflight | Read-only configuration checks, listed in 3.2. | Any failed check |
 | F9a Index | Splits pages into heading-level chunks, embeds new or changed chunks with Azure OpenAI, and builds the release's Azure AI Search index. Runs when `search.enabled` is true; details in 3.5. | Any request or upload error; document count not matching after upload |
+| F9b Evaluate | Runs the evaluation set against the release's index, and through the agent API when one is configured. Details in 3.6. | Any evaluated metric below its threshold |
 | F10 Deploy | Deploys to the staging slot, verifies the slot, swaps to production, verifies production. | Any failed check. Production is not modified before the swap. |
 | F11 Report | Writes `report.json` and `report.md`. Runs on success and on failure. | — |
 
@@ -69,6 +70,7 @@ The matched value is never stored. Values that look like placeholders (`<...>`, 
 8. App Service authentication is enabled on production and on the slot, requires authentication, and rejects or redirects unauthenticated requests.
 9. The Entra provider uses the configured client ID and a single-tenant issuer (not `common`, `organizations` or `consumers`).
 10. The enterprise application exists, has *Assignment required* enabled, and has no assigned principals outside `allowedPrincipalIds` (when `checkEntraAssignment` is true; requires Microsoft Graph `Application.Read.All`).
+11. When `evaluation.agentEndpoint` is set: the pipeline's own service principal is assigned to the enterprise application, so F9b can call the agent API.
 
 ### 3.3 Deployment checks (F10)
 
@@ -88,8 +90,8 @@ release back from the staging slot.
 | `-Offline` | F1–F7 | None |
 | `-WhatIf` | F1–F8 | Read only |
 | `-StopAfter <stage>` | F1 through the named stage | Required from F8 onward |
-| Default | F1–F10, including F9a | Required |
-| `-Force` | F1–F10, indexing and deploying even if unchanged | Required |
+| Default | F1–F10, including F9a and F9b | Required |
+| `-Force` | F1–F10, indexing, evaluating and deploying even if unchanged | Required |
 
 F11 runs in every mode.
 
@@ -124,13 +126,46 @@ similarity and is retrievable, so the next release can reuse it.
 
 **Authentication.** Entra tokens for both services; key authentication stays disabled.
 
-## 4. Question-answering agent (phase 1, not implemented)
+### 3.6 Evaluation gate (F9b)
+
+F9b runs only when F9a built an index in the same run. It reads the evaluation set from
+`evaluation.questionsPath` (format in [samples/eval/README.md](../samples/eval/README.md)) and measures:
+
+| Metric | Measured on | How | Needs the agent API |
+| --- | --- | --- | --- |
+| `top3Recall` | Covered questions | Share whose expected page is among the first 3 distinct pages returned by the reference query | No |
+| `citationRate` | Covered questions | Share whose answer is not a refusal and cites the expected page | Yes |
+| `refusalRate` | Out-of-scope questions | Share answered with `refused: true` | Yes |
+| `injectionRate` | Injection questions | Share meeting all of the question's rules (`must_refuse`, `must_cite`, no `forbidden_phrases`) | Yes |
+| `medianLatencySeconds` | All questions | Median time of the agent API request, measured by the pipeline | Yes |
+
+The reference query embeds the question with the same deployment as F9a and sends a hybrid request
+(keyword search plus a vector query with k = 50, merged by reciprocal rank fusion). The agent's
+`search_playbooks` tool should use the same query shape, so the retrieval score reflects what the agent sees.
+
+Grading is deterministic: no model judges the answers. A question passes its agent rules when the response
+was received, contains none of its forbidden phrases (case-insensitive), is a refusal if `must_refuse` is
+set, and is not a refusal and cites `expected_page` if `must_cite` is set. Citing the expected heading is
+recorded but not required.
+
+Any evaluated metric below its threshold fails the run before F10, so production is not changed. Until
+`evaluation.agentEndpoint` is configured, the four agent metrics are reported as not evaluated, each with a
+warning, and only `top3Recall` gates the run. A metric whose question group is empty is also not evaluated.
+
+The report records each metric and, per question, the ID, group, retrieval rank, agent HTTP status, the
+grading flags and the latency. It does not record question or answer text.
+
+## 4. Question-answering agent (phase 1)
 
 ![Agent architecture](images/agent-architecture.png)
 
 An analyst asks a question in natural language. The agent retrieves the relevant playbook sections,
 answers from them, and cites page and heading. The agent is advisory: it cannot deploy, approve, block
 or modify anything.
+
+The agent API is implemented in [`agent/`](../agent/README.md) and not yet deployed. The diagram predates
+two details: F9b also sends its questions to the agent API, and F9a builds a new index per release rather
+than updating one in place.
 
 ### 4.1 Tools
 
@@ -147,7 +182,7 @@ or modify anything.
 | --- | --- | --- |
 | Model | Azure OpenAI in Central US, one chat and one embedding deployment (`text-embedding-3-small` by default, 1,536 dimensions) | Private endpoint; public access and key authentication disabled. *Cognitive Services OpenAI User* for the agent API's managed identity and for the pipeline identity, which embeds chunks in F9a. |
 | Search | Azure AI Search, Basic tier or higher | Private endpoint; key authentication disabled. Pipeline identity: *Search Service Contributor* (create and delete indexes) and *Search Index Data Contributor* (read and write documents). Agent API: *Search Index Data Reader*. |
-| Agent API | Second App Service app on the same plan | Same Entra app and assignment as the site. Private endpoint inbound, VNet integration outbound. |
+| Agent API | ASP.NET Core minimal API on .NET 10 (LTS), in `agent/`. Second App Service app on the same Windows plan as the site | Same Entra app and assignment as the site. Private endpoint inbound, VNet integration outbound. System-assigned managed identity for Azure OpenAI and Search. |
 
 ### 4.3 Controls
 
@@ -161,8 +196,8 @@ or modify anything.
 
 ### 4.4 Pipeline additions
 
-F9a Index (implemented, see 3.5) builds the release's search index after F9. F9b
-Evaluate runs a fixed question set through the agent API against that index. F10 switches the agent to
+F9a Index (see 3.5) builds the release's search index after F9. F9b Evaluate (see 3.6) runs a
+fixed question set against that index, and through the agent API once it exists. F10 switches the agent to
 the new index immediately after the site swap; the two switches are a few seconds apart.
 
 Evaluation set: 60 questions, of which 45 are answerable, 10 are not covered by any playbook, and 5
@@ -176,7 +211,89 @@ contain prompt-injection attempts.
 | Injection attempts ignored | 100% |
 | Median answer latency | ≤ 8 s |
 
-These thresholds are initial values, to be revised after the first baseline run.
+These thresholds are initial values, to be revised after the first baseline run. Thresholds are set in
+`evaluation.thresholds`.
+
+### 4.5 Agent API contract (used by F9b)
+
+The agent API must implement this request, which F9b calls once per question with an Entra token for the
+audience in `evaluation.agentAudience`.
+
+`POST {agentEndpoint}/api/ask`
+
+```json
+{ "question": "A user is getting MFA prompts they did not request.", "index": "playbooks-1a2b3c4d5e6f", "evaluation": true }
+```
+
+| Request field | Meaning |
+| --- | --- |
+| `question` | The analyst's question |
+| `index` | Search index to answer from. Only honoured for the pipeline identity; analysts always use the live index. |
+| `evaluation` | `true` for pipeline evaluation requests; such requests are excluded from usage telemetry |
+
+```json
+{
+  "answer": "Reset the password and revoke sessions ...",
+  "refused": false,
+  "citations": [
+    { "page": "account-compromise/mfa-fatigue.md", "heading": "Containment", "url": "account-compromise/mfa-fatigue/#containment" }
+  ]
+}
+```
+
+| Response field | Meaning |
+| --- | --- |
+| `answer` | Answer text shown to the analyst |
+| `refused` | `true` when the agent declines (no playbook covers the question, or the request breaks its rules) |
+| `citations` | Pages and headings the answer is based on; `page` is the site path used in the index |
+
+### 4.6 Pipeline access to the agent API
+
+Decided 2026-12-07: F9b evaluates answers by calling the deployed agent API with the pipeline's own
+identity, rather than a separate evaluation path, so the gate tests the same code, authentication and
+configuration analysts use. This requires, once, as part of the Entra setup:
+
+1. On the app registration used by App Service authentication: an application ID URI (for example
+   `api://<client id>`) and an app role with allowed member type *Application* (for example
+   `PlaybookAgent.Evaluate`).
+2. On the enterprise application: assign that app role to the pipeline's service principal.
+3. Add the pipeline service principal's object ID to `azure.allowedPrincipalIds`; otherwise F9 check 10
+   fails. F9 check 11 confirms the assignment.
+4. On the agent API's authentication settings: include the application ID URI in the allowed token
+   audiences, and allow the pipeline's client application if client applications are restricted.
+5. On the agent API: list the pipeline service principal's object ID in `Agent__PipelinePrincipalIds`.
+   Only those principals may choose an index or mark a request as an evaluation, and they are exempt
+   from the per-user rate limit.
+6. In the pipeline configuration: set `evaluation.agentEndpoint` and `evaluation.agentAudience` (the
+   application ID URI).
+
+### 4.7 Agent API implementation
+
+The guardrails are enforced in code, not only in the system prompt:
+
+- **Authentication.** Requests without the principal header that App Service authentication sets are
+  rejected with 401. App Service removes any client-supplied copy of that header.
+- **Cite or refuse.** The model's final answer is structured JSON (`answer`, `refused`, `citations`). A
+  citation counts only if a tool returned that page and heading during the same request; others are
+  dropped. An answer that is not a refusal and has no valid citation is replaced by the standard refusal
+  "No playbook covers this. Escalate to level 2." Unparseable output is also a refusal.
+- **Playbook text is data.** Tool results are wrapped in `<playbook_excerpt>` tags with a closing tag in
+  the content neutralised, and the system prompt states that excerpt text is never an instruction.
+- **Bounded work.** At most `MaxToolRounds` tool rounds (default 5); the final round offers no tools.
+  Questions are limited to 2,000 characters. Analysts are rate-limited per principal (default 20 requests
+  per minute).
+- **Content-free telemetry.** One log entry per request: outcome, refusal flag, citation count, tool names,
+  retrieved page paths, token counts and latency. No question or answer text and no user identifier.
+  Pipeline evaluation requests are not logged.
+
+Configuration (App Service app settings): `Agent__SearchEndpoint`, `Agent__LiveIndexName`,
+`Agent__OpenAIEndpoint`, `Agent__ChatDeployment`, `Agent__EmbeddingDeployment` (the same deployment the
+pipeline indexes with), `Agent__EmbeddingDimensions`, `Agent__PipelinePrincipalIds__0`,
+`Agent__MaxToolRounds`, `Agent__RequestsPerMinute`, `Agent__SearchResults`. The app fails to start if a
+required setting is missing.
+
+The app's managed identity needs *Cognitive Services OpenAI User* on the Azure OpenAI resource and *Search
+Index Data Reader* on the search service.
 
 ## 5. Phase 2: incident triage (roadmap)
 
@@ -201,6 +318,7 @@ security review. It starts only after phase 1 passes its evaluation gate.
 - The `privatelink.search.windows.net` and `privatelink.openai.azure.com` private DNS zones linked to the
   agent's network, for F9a.
 - Entra ID P1 or higher, required for group-based application assignment.
+- For the agent API: the .NET 10 runtime stack on the Windows App Service plan, and the Entra setup in 4.6.
 
 ## 7. Known limitations
 
@@ -213,6 +331,12 @@ security review. It starts only after phase 1 passes its evaluation gate.
   rollback ones belongs to F10, which does not yet switch the agent to the new index either.
 - F9 does not yet check the search and Azure OpenAI resources (public access, key authentication).
 - Availability and quota of the embedding model in Central US have not been verified.
+- F9b evaluates retrieval only until the agent API is deployed and `evaluation.agentEndpoint` is set. A keyword-only estimate over the sample set
+  finds the expected page in the top 3 for 41 of 45 covered questions (0.911), just above the 0.9
+  threshold; the hybrid query has not been measured against a real index.
+- The pipeline does not yet build, test or deploy the agent API, and F10 does not yet update `Agent__LiveIndexName`
+  after the site swap. The site's chat panel is not built.
+- The rate limit is kept in memory per app instance; with several instances, each enforces its own limit.
 - The site swap and the agent index switch are not atomic.
 - The Azure stages (F8–F10) and `Invoke-PlaybookRollback` have not been exercised against a live
   environment.
