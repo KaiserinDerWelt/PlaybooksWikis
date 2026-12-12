@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Proposed |
+| Status | In progress: implemented on the branch, pull request open; not yet run against Azure |
 | Branch | `feature/f9-resource-checks` |
 | Date | 2026-12-11 |
 | Depends on | F9 Preflight, F9a Index, F10 (agent checks 12–14) |
@@ -133,7 +133,22 @@ Pester, ARM mocked by path, in the style of the existing agent preflight tests:
   public access disabled).
 - Checks on the private DNS zones; their absence makes F9a fail with a clear connection error.
 
-## 10. Risks
+## 10. Implementation notes
+
+Changes from the plan made during implementation (2026-12-11):
+
+- **Check 19** is reported as two lines (account exists; account is in `openai.location`) and **check 26**
+  as two lines (one per role), so a failure names the exact problem. A fully configured environment reports
+  14 lines for checks 15–26.
+- A role assigned *below* the resource (on a child scope) does not count; at the resource or any parent scope
+  it does.
+- Role definition IDs: *Search Index Data Reader* `1407120a-92aa-4202-b7e9-c0e197c71c8f`, *Cognitive Services
+  OpenAI User* `5e0bd9bd-7b93-4f28-af87-19fc36ad61bd`.
+- `Invoke-PlaybookArmGet` gained a `-Query` parameter for the role assignment filter.
+
+Tests: Pester 95 → 106.
+
+## 11. Risks
 
 | Risk | Mitigation |
 | --- | --- |

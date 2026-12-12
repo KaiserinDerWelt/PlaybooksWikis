@@ -38,6 +38,9 @@ $script:SearchResource = 'https://search.azure.com'
 $script:CognitiveResource = 'https://cognitiveservices.azure.com'
 $script:SearchSchemaVersion = 1
 $script:AgentIndexSetting = 'Agent__LiveIndexName'
+# Built-in role definition IDs (stable across tenants).
+$script:RoleSearchIndexDataReader = '1407120a-92aa-4202-b7e9-c0e197c71c8f'
+$script:RoleCognitiveServicesOpenAIUser = '5e0bd9bd-7b93-4f28-af87-19fc36ad61bd'
 
 foreach ($assembly in 'System.IO.Compression', 'System.IO.Compression.ZipFile') {
     try { Add-Type -AssemblyName $assembly -ErrorAction Stop } catch { Write-Verbose "Assembly $assembly already available." }
@@ -188,8 +191,9 @@ function Assert-PlaybookAzureModules {
 }
 
 function Invoke-PlaybookArmGet {
-    param([Parameter(Mandatory)][string]$Path, [string]$ApiVersion = '2024-04-01', [switch]$AllowNotFound)
-    $response = Invoke-AzRestMethod -Method GET -Path "$($Path)?api-version=$ApiVersion" -ErrorAction Stop
+    param([Parameter(Mandatory)][string]$Path, [string]$ApiVersion = '2024-04-01', [switch]$AllowNotFound, [string]$Query)
+    $uri = "$($Path)?api-version=$ApiVersion$(if ($Query) { "&$Query" })"
+    $response = Invoke-AzRestMethod -Method GET -Path $uri -ErrorAction Stop
     if ($AllowNotFound -and $response.StatusCode -eq 404) { return $null }
     if ($response.StatusCode -ge 400) { throw "ARM GET $Path returned $($response.StatusCode)." }
     return ($response.Content | ConvertFrom-Json -Depth 20 -AsHashtable)
@@ -283,6 +287,7 @@ function Read-PlaybookConfig {
             embeddingDeployment = ''
             embeddingModel      = 'text-embedding-3-small'
             dimensions          = 1536
+            location            = 'centralus'  # region of the Azure OpenAI account (F9 check 19)
             batchSize           = 16
         }
         evaluation = @{
@@ -1266,6 +1271,152 @@ function Test-PlaybookPreflight {
         }
     }
 
+    if ($Config.ContainsKey('search') -and $Config.search.enabled) {
+        foreach ($c in Test-PlaybookSearchAndModelPreflight -Config $Config) { $checks.Add($c) }
+    }
+
+    return $checks.ToArray()
+}
+
+#endregion
+
+#region ---------- F9 Search and model checks ----------
+
+function ConvertTo-PlaybookEndpointKey {
+    <# Scheme and host, lower case, for comparing endpoints that differ only in case or a trailing slash. #>
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return '' }
+    $uri = $null
+    if ([System.Uri]::TryCreate($Url.Trim(), [System.UriKind]::Absolute, [ref]$uri)) { return "$($uri.Scheme)://$($uri.Host)".ToLowerInvariant() }
+    return $Url.Trim().TrimEnd('/').ToLowerInvariant()
+}
+
+function Get-PlaybookResourceGroupPath {
+    param([Parameter(Mandatory)][hashtable]$Azure)
+    return "/subscriptions/$($Azure.subscriptionId)/resourceGroups/$($Azure.resourceGroup)"
+}
+
+function Find-PlaybookAzureResource {
+    <#
+        Lists resources of one type in the resource group and returns the one whose endpoint matches -Endpoint.
+        -EndpointOf maps a resource to its endpoint URL.
+    #>
+    param(
+        [Parameter(Mandatory)][hashtable]$Azure,
+        [Parameter(Mandatory)][string]$Type,
+        [Parameter(Mandatory)][string]$ApiVersion,
+        [Parameter(Mandatory)][string]$Endpoint,
+        [Parameter(Mandatory)][scriptblock]$EndpointOf
+    )
+    $list = Invoke-PlaybookArmGet -Path "$(Get-PlaybookResourceGroupPath -Azure $Azure)/providers/$Type" -ApiVersion $ApiVersion
+    $wanted = ConvertTo-PlaybookEndpointKey $Endpoint
+    foreach ($resource in @(Get-PlaybookValue $list 'value')) {
+        if ((ConvertTo-PlaybookEndpointKey (& $EndpointOf $resource)) -eq $wanted) { return $resource }
+    }
+    return $null
+}
+
+function Test-PlaybookServiceNetwork {
+    <# Public access, local (key) authentication and private endpoint checks shared by AI Search and Azure OpenAI. #>
+    param([Parameter(Mandatory)][string]$Label, [Parameter(Mandatory)]$Resource)
+    $publicAccess = [string](Get-PlaybookValue $Resource 'properties.publicNetworkAccess')
+    $localAuthOff = [bool](Get-PlaybookValue $Resource 'properties.disableLocalAuth')
+    $approved = @(@(Get-PlaybookValue $Resource 'properties.privateEndpointConnections') | Where-Object {
+            (Get-PlaybookValue $_ 'properties.privateLinkServiceConnectionState.status') -eq 'Approved'
+        })
+    @(
+        [pscustomobject]@{ Check = "$($Label): public network access disabled"; Passed = ($publicAccess -ieq 'Disabled'); Detail = "publicNetworkAccess=$publicAccess" }
+        [pscustomobject]@{ Check = "$($Label): key authentication disabled"; Passed = $localAuthOff; Detail = "disableLocalAuth=$localAuthOff" }
+        [pscustomobject]@{ Check = "$($Label): approved private endpoint"; Passed = ($approved.Count -ge 1); Detail = "$($approved.Count) approved connection(s)" }
+    )
+}
+
+function Test-PlaybookRoleAssignment {
+    <# True if the principal holds the role definition at the resource scope or a parent scope (resource group, subscription). #>
+    param([Parameter(Mandatory)][string]$Scope, [Parameter(Mandatory)][string]$PrincipalId, [Parameter(Mandatory)][string]$RoleDefinitionId)
+    $filter = [System.Uri]::EscapeDataString("principalId eq '$PrincipalId'")
+    $result = Invoke-PlaybookArmGet -Path "$Scope/providers/Microsoft.Authorization/roleAssignments" -ApiVersion '2022-04-01' -Query "`$filter=$filter"
+    foreach ($assignment in @(Get-PlaybookValue $result 'value')) {
+        $role = [string](Get-PlaybookValue $assignment 'properties.roleDefinitionId')
+        $assignedScope = [string](Get-PlaybookValue $assignment 'properties.scope')
+        $atOrAbove = $assignedScope -eq '/' -or $Scope.StartsWith($assignedScope.TrimEnd('/'), [System.StringComparison]::OrdinalIgnoreCase)
+        if ($role.EndsWith("/$RoleDefinitionId", [System.StringComparison]::OrdinalIgnoreCase) -and $atOrAbove -and
+            (Get-PlaybookValue $assignment 'properties.principalId') -eq $PrincipalId) { return $true }
+    }
+    return $false
+}
+
+function Test-PlaybookSearchAndModelPreflight {
+    <#
+        F9 checks 15-26: the AI Search service and Azure OpenAI account behind the configured endpoints are
+        private and keyless, the embedding deployment matches, and the agent uses the same services with
+        the data-plane roles it needs.
+    #>
+    param([Parameter(Mandatory)][hashtable]$Config)
+    $azure = $Config.azure
+    $openai = $Config.openai
+    $checks = [System.Collections.Generic.List[object]]::new()
+    $add = { param($name, [bool]$pass, $detail) $checks.Add([pscustomobject]@{ Check = $name; Passed = $pass; Detail = $detail }) }
+
+    $search = Find-PlaybookAzureResource -Azure $azure -Type 'Microsoft.Search/searchServices' -ApiVersion '2023-11-01' `
+        -Endpoint $Config.search.endpoint -EndpointOf { param($r) "https://$($r.name).search.windows.net" }
+    & $add 'Search service for search.endpoint exists in the resource group' ($null -ne $search) $Config.search.endpoint
+    if ($search) { foreach ($c in Test-PlaybookServiceNetwork -Label 'Search' -Resource $search) { $checks.Add($c) } }
+
+    $account = Find-PlaybookAzureResource -Azure $azure -Type 'Microsoft.CognitiveServices/accounts' -ApiVersion '2024-10-01' `
+        -Endpoint $openai.endpoint -EndpointOf {
+            param($r)
+            $endpoint = Get-PlaybookValue $r 'properties.endpoint'
+            if ($endpoint) { $endpoint } else { "https://$(Get-PlaybookValue $r 'properties.customSubDomainName').openai.azure.com" }
+        }
+    & $add 'Azure OpenAI account for openai.endpoint exists in the resource group' ($null -ne $account) $openai.endpoint
+    $deploymentPath = $null
+    if ($account) {
+        $location = ([string]$account.location).Replace(' ', '').ToLowerInvariant()
+        & $add 'Azure OpenAI account is in openai.location' ($location -eq ([string]$openai.location).ToLowerInvariant()) "location=$location"
+        foreach ($c in Test-PlaybookServiceNetwork -Label 'Azure OpenAI' -Resource $account) { $checks.Add($c) }
+        $deploymentPath = "$($account.id)/deployments"
+        $embedding = Invoke-PlaybookArmGet -Path "$deploymentPath/$($openai.embeddingDeployment)" -ApiVersion '2024-10-01' -AllowNotFound
+        $model = [string](Get-PlaybookValue $embedding 'properties.model.name')
+        & $add 'Embedding deployment runs openai.embeddingModel' ($null -ne $embedding -and $model -eq $openai.embeddingModel) `
+            "deployment=$($openai.embeddingDeployment), model=$(if ($embedding) { $model } else { '(not found)' })"
+    }
+
+    if (-not ($Config.ContainsKey('agent') -and $Config.agent.appName)) { return $checks.ToArray() }
+
+    $agentAzure = Get-PlaybookAgentAzure -Config $Config
+    $agentSite = Invoke-PlaybookArmGet -Path (Get-PlaybookSitePath -Azure $agentAzure) -AllowNotFound
+    if (-not $agentSite) { return $checks.ToArray() }   # check 12 already reports the missing app
+    $settings = Get-PlaybookAppSettings -Azure $agentAzure
+    $setting = { param($name) if ($settings.ContainsKey("Agent__$name")) { [string]$settings["Agent__$name"] } else { '' } }
+    $dimensions = & $setting 'EmbeddingDimensions'
+    if (-not $dimensions) { $dimensions = '1536' }
+    $mismatches = @(
+        if ((ConvertTo-PlaybookEndpointKey (& $setting 'SearchEndpoint')) -ne (ConvertTo-PlaybookEndpointKey $Config.search.endpoint)) { 'SearchEndpoint' }
+        if ((ConvertTo-PlaybookEndpointKey (& $setting 'OpenAIEndpoint')) -ne (ConvertTo-PlaybookEndpointKey $openai.endpoint)) { 'OpenAIEndpoint' }
+        if ((& $setting 'EmbeddingDeployment') -ne $openai.embeddingDeployment) { 'EmbeddingDeployment' }
+        if ($dimensions -ne [string]$openai.dimensions) { 'EmbeddingDimensions' }
+    )
+    & $add 'Agent uses the pipeline''s search service and embedding deployment' ($mismatches.Count -eq 0) `
+        $(if ($mismatches.Count) { "Different from the pipeline: $($mismatches -join ', ')" } else { '' })
+
+    if ($deploymentPath) {
+        $chatName = & $setting 'ChatDeployment'
+        $chat = if ($chatName) { Invoke-PlaybookArmGet -Path "$deploymentPath/$chatName" -ApiVersion '2024-10-01' -AllowNotFound } else { $null }
+        & $add 'Agent''s chat deployment exists' ($null -ne $chat) "deployment=$chatName"
+    }
+
+    $principalId = [string](Get-PlaybookValue $agentSite 'identity.principalId')
+    if ($principalId) {
+        if ($search) {
+            & $add 'Agent identity has Search Index Data Reader on the search service' `
+                (Test-PlaybookRoleAssignment -Scope $search.id -PrincipalId $principalId -RoleDefinitionId $script:RoleSearchIndexDataReader) "principalId=$principalId"
+        }
+        if ($account) {
+            & $add 'Agent identity has Cognitive Services OpenAI User on the Azure OpenAI account' `
+                (Test-PlaybookRoleAssignment -Scope $account.id -PrincipalId $principalId -RoleDefinitionId $script:RoleCognitiveServicesOpenAIUser) "principalId=$principalId"
+        }
+    }
     return $checks.ToArray()
 }
 
