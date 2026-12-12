@@ -48,7 +48,7 @@ the run before deployment (fail-closed). A report is written on every run, inclu
 | F6 Navigation | Generate `mkdocs.yml`, navigation, home page and `web.config` |
 | F7 Build | `mkdocs build --strict`, content manifest, zip package |
 | F8 Diff | Compare the manifest with the one in production |
-| F9 Preflight | Read-only verification of network, authentication and Entra assignment settings |
+| F9 Preflight | Read-only verification of network, authentication and Entra assignment settings, and of the search and Azure OpenAI services the agent depends on |
 | F9a Index | Chunk pages by heading, embed new or changed chunks, build the release's Azure AI Search index |
 | F9b Evaluate | Run the evaluation set against the new index (and the agent API, once configured); fail below any threshold |
 | F10 Deploy | Zip deploy to the staging slot, smoke test, slot swap, production smoke test; switch the agent API to the release's index; delete release indexes no longer needed |
@@ -122,7 +122,7 @@ are allowed for offline runs; the Azure stages refuse to start while any remain.
 | `PLAYBOOK_SITE_AUTH_CLIENT_ID` | Client ID of the Entra app registration used by App Service authentication |
 | `PLAYBOOK_SOC_GROUP_OBJECT_ID` | Object ID of the only group permitted on that app |
 | `PLAYBOOK_SEARCH_ENDPOINT` | Azure AI Search endpoint, `https://<service>.search.windows.net` |
-| `PLAYBOOK_OPENAI_ENDPOINT` | Azure OpenAI endpoint (Central US), `https://<resource>.openai.azure.com` |
+| `PLAYBOOK_OPENAI_ENDPOINT` | Azure OpenAI endpoint (Central US, checked against `openai.location`), `https://<resource>.openai.azure.com` |
 | `PLAYBOOK_EMBEDDING_DEPLOYMENT` | Name of the embedding model deployment |
 | `PLAYBOOK_AGENT_APP_NAME` | App Service app name of the agent API (see the `agent` section below) |
 
@@ -149,7 +149,7 @@ to `secretScan.allowlist`, after review confirms a false positive.
 | Item | State |
 | --- | --- |
 | Module, stages F1 to F11 | Implemented; not yet run against Azure |
-| Pester tests | Implemented; 95 tests passing |
+| Pester tests | Implemented; 106 tests passing |
 | Agent API | Implemented; 33 xUnit tests passing; not yet deployed |
 | Agent API pipeline (`agent-api.yml`) | Written (reference only) |
 | Agent index switch and index clean-up (F10) | Implemented; not yet run against Azure |

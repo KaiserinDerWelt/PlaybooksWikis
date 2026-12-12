@@ -4,7 +4,7 @@
 | --- | --- |
 | Owner | KaiserinDerWelt |
 | Created | 2026-11-23 |
-| Status | Content pipeline (F1–F11, including F9a, F9b and the F10 agent index switch and index clean-up), sample data, agent API and its deployment pipeline implemented, not yet run against Azure. Infrastructure (Bicep) and chat panel not started. |
+| Status | Content pipeline (F1–F11, including F9a, F9b, the F9 checks of the search and model services, and the F10 agent index switch and index clean-up), sample data, agent API and its deployment pipeline implemented, not yet run against Azure. Infrastructure (Bicep) and chat panel not started. |
 | Related | [architecture.md](architecture.md) |
 
 ## 1. Summary
@@ -150,6 +150,8 @@ F9a, F9b and the agent API make up phase 1. The agent design is described in
   for F9b, an application app role assignment on the Entra app used by the site and the agent API.
   F10 lists and deletes indexes with the *Search Service Contributor* role already granted for F9a.
 - Pipeline runs are serialised by an exclusive lock on the `soc-playbooks-prod` environment.
+- The agent and the pipeline use the same search service, Azure OpenAI account and embedding deployment;
+  F9 verifies this on every run.
 - `SupportsShouldProcess` on every operation that changes state; `-StopAfter` to end a run at a given
   stage.
 - Idempotent: a run with no content changes deploys nothing.
@@ -210,6 +212,7 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 | --- | --- | --- |
 | *Assignment required* disabled on the Entra app | Every tenant user can read the playbooks | Set in IaC; verified by F9 on every run |
 | Public network access re-enabled or a temporary access rule added | Site reachable from the internet (still behind sign-in) | Azure Policy denying public network access on the resource group; verified by F9 |
+| Search service or Azure OpenAI reachable publicly or with API keys | The index, which holds every playbook section, is readable without the site's controls | Public access and key authentication disabled; private endpoints; verified by F9 checks 15–22 on every run |
 | Source repository or pipeline artifacts less protected than the site | Content bypasses the access controls | Repository restricted to SOC and maintainers; artifacts contain only the report; short retention |
 | Self-hosted agent compromised or shared | Deployment rights and content exposed | Dedicated agent pool in the SOC network; least-privilege identity |
 | AVD peering or private DNS misconfigured | SOC users cannot reach the site | Private DNS zone linked to the AVD network; criterion 4 |
@@ -225,6 +228,7 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 | Agent invents a containment step | Analyst acts on incorrect guidance | Cite-or-decline rule; answers quote `get_section` output; 100% refusal threshold on out-of-scope questions |
 | Instruction embedded in playbook text alters agent behaviour | Incorrect or harmful answer | Retrieved text passed as data; injection page and five injection questions in the evaluation set |
 | Model, prompt or chunking change degrades quality | Silent regression | F9b thresholds fail the run; scores recorded per run |
+| Agent configured with a different embedding deployment or search service than the pipeline | Questions embedded with another model than the index; poor answers without errors | F9 checks 23–25 compare the agent's settings with the pipeline's on every run |
 | Questions or answers written to logs | Incident details exposed outside the SOC | Content-free telemetry schema; criterion 15 |
 | Sample content mistaken for real guidance | Fictional steps used in a real incident | `dummy: true` front matter, banner on every page, README notice |
 | Token cost grows with usage | Budget overrun | Per-user rate limit; budget alert on the resource group |
@@ -272,7 +276,7 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 | 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11, F9a, F9b and the F10 agent index switch and clean-up implemented; not yet run against Azure |
 | 2 | Azure Pipelines definitions: content (`publish-playbooks.yml`) and agent API (`agent-api.yml`) | Written (reference only) |
 | 3 | Bicep for the SOC resource group: plan, app, slot, private endpoint, NSG, DNS link, agent, search, model, policy assignment | Not started |
-| 4 | Pester test suite | Implemented (95 tests) |
+| 4 | Pester test suite | Implemented (106 tests) |
 | 5 | Setup runbook: Entra app and assignment, peering, RBAC, first deployment | Not started |
 | 6 | Report from the first `-WhatIf` run against the sample playbooks | Not started |
 | 7 | Evidence for acceptance criteria 4–9 and 14 | Not started |

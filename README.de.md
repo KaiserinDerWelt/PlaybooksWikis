@@ -54,7 +54,7 @@ Bericht geschrieben, auch bei fehlgeschlagenen.
 | F6 Navigation | `mkdocs.yml`, Navigation, Startseite und `web.config` erzeugen |
 | F7 Build | `mkdocs build --strict`, Inhaltsmanifest, ZIP-Paket |
 | F8 Diff | Manifest mit dem Manifest in Produktion vergleichen |
-| F9 Preflight | Rein lesende Prüfung der Netzwerk-, Authentifizierungs- und Entra-Zuweisungseinstellungen |
+| F9 Preflight | Rein lesende Prüfung der Netzwerk-, Authentifizierungs- und Entra-Zuweisungseinstellungen sowie der Such- und Azure-OpenAI-Dienste, von denen der Agent abhängt |
 | F9a Index | Seiten nach Überschriften in Chunks zerlegen, neue oder geänderte Chunks einbetten, den Azure-AI-Search-Index des Releases aufbauen |
 | F9b Evaluate | Evaluierungsdatensatz gegen den neuen Index ausführen (und gegen die Agent-API, sobald konfiguriert); bei Unterschreiten eines Schwellenwerts abbrechen |
 | F10 Deploy | ZIP-Bereitstellung in den Staging-Slot, Smoke-Test, Slot-Tausch, Smoke-Test in Produktion; Agent-API auf den Index des Releases umstellen; nicht mehr benötigte Release-Indizes löschen |
@@ -130,7 +130,7 @@ vorhanden sind.
 | `PLAYBOOK_SITE_AUTH_CLIENT_ID` | Client-ID der Entra-App-Registrierung, die die App-Service-Authentifizierung verwendet |
 | `PLAYBOOK_SOC_GROUP_OBJECT_ID` | Objekt-ID der einzigen Gruppe, die für diese App zugelassen ist |
 | `PLAYBOOK_SEARCH_ENDPOINT` | Azure-AI-Search-Endpunkt, `https://<service>.search.windows.net` |
-| `PLAYBOOK_OPENAI_ENDPOINT` | Azure-OpenAI-Endpunkt (Central US), `https://<resource>.openai.azure.com` |
+| `PLAYBOOK_OPENAI_ENDPOINT` | Azure-OpenAI-Endpunkt (Central US, geprüft gegen `openai.location`), `https://<resource>.openai.azure.com` |
 | `PLAYBOOK_EMBEDDING_DEPLOYMENT` | Name des Embedding-Modell-Deployments |
 | `PLAYBOOK_AGENT_APP_NAME` | Name der App-Service-App der Agent-API (siehe Abschnitt `agent` unten) |
 
@@ -160,7 +160,7 @@ in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalar
 | Element | Stand |
 | --- | --- |
 | Modul, Stufen F1 bis F11 | Implementiert; noch nicht gegen Azure ausgeführt |
-| Pester-Tests | Implementiert; 95 Tests erfolgreich |
+| Pester-Tests | Implementiert; 106 Tests erfolgreich |
 | Agent-API | Implementiert; 33 xUnit-Tests erfolgreich; noch nicht bereitgestellt |
 | Pipeline der Agent-API (`agent-api.yml`) | Verfasst (nur als Referenz) |
 | Indexwechsel des Agenten und Bereinigung alter Indizes (F10) | Implementiert; noch nicht gegen Azure ausgeführt |
