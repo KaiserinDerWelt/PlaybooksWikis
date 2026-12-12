@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | In progress: implemented on the branch, not yet merged or run against Azure |
+| Status | Done: merged 2026-12-11 (PR #4); not yet run against Azure |
 | Branch | `feature/f10-deploy` |
 | Date | 2026-12-09 |
 | Depends on | F9a Index, F9b Evaluate, agent API (`agent/`) |
