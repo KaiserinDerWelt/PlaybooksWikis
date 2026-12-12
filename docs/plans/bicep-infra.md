@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Status | Proposed |
+| Status | In progress: implemented on the branch, pull request open; not yet deployed |
 | Branch | `feature/bicep-infra` |
 | Date | 2026-12-11 |
 | Depends on | Architecture §1, §2, §4.2, §4.6, §6; F9 checks (including [f9-resource-checks.md](f9-resource-checks.md)) |
@@ -131,7 +131,35 @@ empty resource group, followed by a `-WhatIf` run of the pipeline module.
 - The Entra app registration itself (D3); the template only references it.
 - Model quota requests.
 
-## 10. Risks
+## 10. Implementation notes
+
+Changes from the plan made during implementation (2026-12-11):
+
+- **Modules.** One shared `webapp.bicep` for the site and the agent (both get the same security settings),
+  and a `role.bicep` that assigns a role on a search service, Azure OpenAI account or web app by resource ID.
+  Settings are literal values in the module, not `union()` results, so the compiled template shows them and
+  the tests can assert them.
+- **Policy.** Only two built-in definitions are assigned: *Azure AI Search services should have local
+  authentication methods disabled* (`6300012e-e9a4-4649-b41f-a85f5c43be91`) and *Azure AI Services resources
+  should have key access disabled* (`71ef260a-8f18-47b7-abcb-62d0673d94dc`), both with Audit, Deny and Disabled
+  effects. The public-network-access definitions were not added: their IDs could not be confirmed, and the
+  App Service one supports only `AuditIfNotExists`. F9 enforces public access on every run.
+- **Slots.** Each app's staging slot has its own private endpoint (`sites-staging`), so the pipeline reaches
+  the slot's SCM site with public access disabled.
+- **NSG.** The endpoint subnet also admits the agent's integration subnet, which calls search and Azure
+  OpenAI through their private endpoints. All three client groups can reach all endpoints; narrowing by
+  destination (application security groups) is left for later.
+- **Monitoring.** The agent sends telemetry through the Application Insights agent
+  (`ApplicationInsightsAgent_EXTENSION_VERSION`), with `Logging__ApplicationInsights__LogLevel__PlaybookAgent`
+  at Information so the per-request entries are kept. Unverified until the first deployment.
+- **Credential parameter.** `authCredentialSettingName` names the app setting that holds the site's Entra client
+  credential (needed for the token store); the value is never in the template.
+- **Pipeline check after deployment** runs `Publish-PlaybookSite -StopAfter Preflight` with the content
+  pipeline's connection, so F9 runs with the identity it normally uses.
+
+Tests: 10 template tests (`tests/Infra.Tests.ps1`); the module suite is unchanged on this branch (95).
+
+## 11. Risks
 
 | Risk | Mitigation |
 | --- | --- |

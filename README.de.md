@@ -36,6 +36,9 @@ Die verlinkten Detaildokumente (Architektur, Aufgabendefinition, Agent-API, Feat
 | `samples/negative/` | Eingaben, die einen Lauf abbrechen müssen: eingeschleuste Secrets und eine Namenskollision. |
 | `docs/architecture.md` | Architektur, Pipeline-Stufen, Agent-Design, betriebliche Anforderungen. |
 | `docs/task-definition.md` | Anforderungen, Abnahmekriterien, Risiken und Entscheidungsprotokoll. |
+| `infra/` | Bicep-Vorlagen für die SOC-Ressourcengruppe und die Netzwerkteile. Siehe [infra/README.md](infra/README.md). |
+| `pipelines/infra.yml` | Azure-Pipelines-Definition für die Infrastruktur: Vorlagentests bei Pull Requests, What-if und freigegebene Bereitstellung aus `main`. Nur als Referenz. |
+| `tests/Infra.Tests.ps1` | Pester-Tests über die kompilierten Bicep-Vorlagen (Tag `Infra`); ohne Bicep CLI übersprungen. |
 | `docs/plans/` | Ein Plan pro Feature, verfasst vor der Umsetzung. |
 
 ## Pipeline im Überblick
@@ -70,6 +73,7 @@ Details zu den Stufen und den Prüfungen von F9 stehen in [docs/architecture.md]
 - Nur für die Stufen F8 bis F10: Az.Accounts und Az.Websites sowie ein angemeldeter Azure-Kontext
 - Für F9a: ein Azure-AI-Search-Dienst und ein Azure-OpenAI-Embedding-Deployment, die vom Pipeline-Agenten aus erreichbar sind
 - Für die Agent-API: .NET 10 SDK
+- Für die Infrastrukturvorlagen und ihre Tests: Bicep CLI
 
 ## Verwendung
 
@@ -169,7 +173,7 @@ in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalar
 | Beispiel-Playbooks (50) und Evaluierungsdatensatz (60 Fragen) | Abgeschlossen; die Beispieldaten bauen offline fehlerfrei |
 | Suchindexierung (F9a) | Implementiert; noch nicht gegen Azure ausgeführt |
 | Evaluierungs-Gate (F9b) | Implementiert; prüft nur die Retrieval-Qualität, bis `evaluation.agentEndpoint` gesetzt ist; noch nicht gegen Azure ausgeführt |
-| Bicep-Vorlagen für die Ressourcengruppe | Nicht begonnen |
+| Bicep-Vorlagen für die Ressourcengruppe | Verfasst, mit Pipeline und 10 Vorlagentests; noch nicht bereitgestellt |
 | Microsoft-Sentinel-Triage (Phase 2) | Nicht begonnen |
 
 ## Sicherheit
