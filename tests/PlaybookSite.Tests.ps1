@@ -519,6 +519,106 @@ InModuleScope PlaybookSite {
         }
     }
 
+    Describe 'F9 search and model checks' {
+        BeforeEach {
+            $rg = '/subscriptions/s/resourceGroups/rg'
+            $approved = @(@{ properties = @{ privateLinkServiceConnectionState = @{ status = 'Approved' } } })
+            $script:fx = @{
+                config   = @{
+                    azure  = @{ subscriptionId = 's'; resourceGroup = 'rg'; appName = 'site'; slot = 'staging' }
+                    search = @{ enabled = $true; endpoint = 'https://srch.search.windows.net/' }
+                    openai = @{ endpoint = 'https://AOAI-custom.openai.azure.com'; embeddingDeployment = 'emb'; embeddingModel = 'text-embedding-3-small'; dimensions = 1536; location = 'centralus' }
+                    agent  = @{ appName = 'agent'; slot = 'staging' }
+                }
+                search   = @{ id = "$rg/providers/Microsoft.Search/searchServices/srch"; name = 'srch'
+                    properties = @{ publicNetworkAccess = 'disabled'; disableLocalAuth = $true; privateEndpointConnections = $approved } }
+                account  = @{ id = "$rg/providers/Microsoft.CognitiveServices/accounts/aoai"; name = 'aoai'; location = 'centralus'
+                    properties = @{ endpoint = 'https://aoai-custom.openai.azure.com/'; publicNetworkAccess = 'Disabled'; disableLocalAuth = $true; privateEndpointConnections = $approved } }
+                embedding = @{ properties = @{ model = @{ name = 'text-embedding-3-small' } } }
+                chat     = @{ properties = @{ model = @{ name = 'chat-model' } } }
+                settings = @{ Agent__SearchEndpoint = 'https://SRCH.search.windows.net'; Agent__OpenAIEndpoint = 'https://aoai-custom.openai.azure.com/'
+                    Agent__EmbeddingDeployment = 'emb'; Agent__ChatDeployment = 'chat' }
+                roles    = @(
+                    @{ properties = @{ principalId = 'mi-1'; scope = $rg; roleDefinitionId = '/subscriptions/s/providers/Microsoft.Authorization/roleDefinitions/1407120a-92aa-4202-b7e9-c0e197c71c8f' } }
+                    @{ properties = @{ principalId = 'mi-1'; scope = "$rg/providers/Microsoft.CognitiveServices/accounts/aoai"; roleDefinitionId = '/providers/Microsoft.Authorization/roleDefinitions/5e0bd9bd-7b93-4f28-af87-19fc36ad61bd' } }
+                )
+            }
+            Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/providers/Microsoft.Search/searchServices' } { @{ value = @($script:fx.search | Where-Object { $_ }) } }
+            Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/providers/Microsoft.CognitiveServices/accounts' } { @{ value = @($script:fx.account | Where-Object { $_ }) } }
+            Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/deployments/emb' } { $script:fx.embedding }
+            Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/deployments/chat' } { $script:fx.chat }
+            Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent' } { @{ id = 'agent'; identity = @{ type = 'SystemAssigned'; principalId = 'mi-1' } } }
+            Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/roleAssignments' } { @{ value = $script:fx.roles } }
+            Mock Get-PlaybookAppSettings { $script:fx.settings }
+            $failedChecks = { param($config) @(Test-PlaybookSearchAndModelPreflight -Config $config | Where-Object { -not $_.Passed } | ForEach-Object Check) }
+        }
+
+        It 'passes for private, keyless services that match the agent configuration' {
+            $checks = @(Test-PlaybookSearchAndModelPreflight -Config $script:fx.config)
+            $checks.Count | Should -Be 14
+            @($checks | Where-Object { -not $_.Passed }).Count | Should -Be 0
+            Should -Invoke Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/searchServices/srch/providers/Microsoft.Authorization/roleAssignments' -and $Query -like '*principalId%20eq%20%27mi-1%27*' }
+        }
+
+        It 'fails the search service with public access and keys enabled' {
+            $script:fx.search.properties.publicNetworkAccess = 'enabled'
+            $script:fx.search.properties.disableLocalAuth = $false
+            & $failedChecks $script:fx.config | Should -Be @('Search: public network access disabled', 'Search: key authentication disabled')
+        }
+
+        It 'fails Azure OpenAI with only a pending private endpoint, in the wrong region' {
+            $script:fx.account.location = 'East US'
+            $script:fx.account.properties.privateEndpointConnections = @(@{ properties = @{ privateLinkServiceConnectionState = @{ status = 'Pending' } } })
+            & $failedChecks $script:fx.config | Should -Be @('Azure OpenAI account is in openai.location', 'Azure OpenAI: approved private endpoint')
+        }
+
+        It 'reports a missing search service once and skips the checks that depend on it' {
+            $script:fx.search = $null
+            $checks = @(Test-PlaybookSearchAndModelPreflight -Config $script:fx.config)
+            @($checks | Where-Object { -not $_.Passed }).Check | Should -Be 'Search service for search.endpoint exists in the resource group'
+            @($checks | Where-Object Check -like 'Search:*').Count | Should -Be 0
+            @($checks | Where-Object Check -like '*Search Index Data Reader*').Count | Should -Be 0
+        }
+
+        It 'fails when the embedding deployment is missing or runs another model' {
+            $script:fx.embedding = $null
+            & $failedChecks $script:fx.config | Should -Be @('Embedding deployment runs openai.embeddingModel')
+            $script:fx.embedding = @{ properties = @{ model = @{ name = 'text-embedding-3-large' } } }
+            & $failedChecks $script:fx.config | Should -Be @('Embedding deployment runs openai.embeddingModel')
+        }
+
+        It 'names each agent setting that differs from the pipeline' {
+            $script:fx.settings.Agent__EmbeddingDeployment = 'other'
+            $script:fx.settings.Agent__EmbeddingDimensions = '3072'
+            $check = Test-PlaybookSearchAndModelPreflight -Config $script:fx.config | Where-Object Check -like 'Agent uses*'
+            $check.Passed | Should -BeFalse
+            $check.Detail | Should -Be 'Different from the pipeline: EmbeddingDeployment, EmbeddingDimensions'
+        }
+
+        It 'fails when the chat deployment does not exist' {
+            $script:fx.chat = $null
+            & $failedChecks $script:fx.config | Should -Be @("Agent's chat deployment exists")
+        }
+
+        It 'does not accept a role held by another principal or a different role' {
+            $script:fx.roles[0].properties.principalId = 'someone-else'
+            $script:fx.roles[1].properties.roleDefinitionId = '/providers/Microsoft.Authorization/roleDefinitions/a97b65f3-24c7-4388-baec-2e87135dc908'
+            & $failedChecks $script:fx.config | Should -Be @('Agent identity has Search Index Data Reader on the search service', 'Agent identity has Cognitive Services OpenAI User on the Azure OpenAI account')
+        }
+
+        It 'does not accept a role assigned below the resource' {
+            $script:fx.roles[0].properties.scope = "$($script:fx.search.id)/child/x"
+            & $failedChecks $script:fx.config | Should -Be @('Agent identity has Search Index Data Reader on the search service')
+        }
+
+        It 'runs no agent checks without an agent app' {
+            $script:fx.config.agent.appName = ''
+            $checks = @(Test-PlaybookSearchAndModelPreflight -Config $script:fx.config)
+            $checks.Count | Should -Be 10
+            Should -Invoke Get-PlaybookAppSettings -Times 0
+        }
+    }
+
     Describe 'F10 agent switch and index clean-up' {
         BeforeAll {
             # Az commands the module calls; stubbed so they can be mocked when Az is not installed.
@@ -684,6 +784,7 @@ InModuleScope PlaybookSite {
 
         Context 'Preflight checks for the agent app' {
             BeforeEach {
+                Mock Test-PlaybookSearchAndModelPreflight { }
                 Mock Get-AzContext { [pscustomobject]@{ Subscription = [pscustomobject]@{ Id = 's' }; Tenant = [pscustomobject]@{ Id = 't' } } }
                 Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/site' } { @{ id = 'site'; properties = @{ httpsOnly = $true } } }
                 Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/slots/staging' } { @{ id = 'slot' } }
@@ -707,6 +808,14 @@ InModuleScope PlaybookSite {
                 Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent/config/slotConfigNames' } { @{ properties = @{ appSettingNames = @() } } }
                 $failed = @(Test-PlaybookPreflight -Config (New-F10Config) | Where-Object { -not $_.Passed }).Check
                 $failed | Should -Be @('Agent app has a system-assigned managed identity', 'Agent__LiveIndexName is a slot setting on the agent app')
+            }
+            It 'runs the search and model checks only when search is enabled' {
+                $null = Test-PlaybookPreflight -Config (New-F10Config)
+                Should -Invoke Test-PlaybookSearchAndModelPreflight -Times 1 -Exactly
+                $config = New-F10Config
+                $config.search.enabled = $false
+                $null = Test-PlaybookPreflight -Config $config
+                Should -Invoke Test-PlaybookSearchAndModelPreflight -Times 1 -Exactly
             }
             It 'adds no agent checks when no agent is configured' {
                 @(Test-PlaybookPreflight -Config (New-F10Config -AgentApp '') | Where-Object Check -like '*gent*').Count | Should -Be 0

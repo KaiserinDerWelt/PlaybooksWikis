@@ -82,6 +82,31 @@ When `agent.appName` is set:
 13. The agent app has a system-assigned managed identity.
 14. `Agent__LiveIndexName` is a slot setting on the agent app, so a code swap of the agent does not change its index.
 
+When `search.enabled` is true, the Azure AI Search service and the Azure OpenAI account are found in the
+resource group by matching `search.endpoint` and `openai.endpoint`:
+
+15. The search service exists in the configured resource group.
+16. The search service has public network access disabled.
+17. The search service has key authentication disabled (`disableLocalAuth`).
+18. The search service has at least one approved private endpoint connection.
+19. The Azure OpenAI account exists in the configured resource group, in `openai.location` (default `centralus`).
+20. The Azure OpenAI account has public network access disabled.
+21. The Azure OpenAI account has key authentication disabled.
+22. The Azure OpenAI account has at least one approved private endpoint connection.
+23. The deployment named in `openai.embeddingDeployment` exists and runs `openai.embeddingModel`.
+
+When `agent.appName` is also set:
+
+24. The agent's `Agent__SearchEndpoint`, `Agent__OpenAIEndpoint`, `Agent__EmbeddingDeployment` and
+    `Agent__EmbeddingDimensions` match the pipeline's configuration. Otherwise the agent would embed questions
+    with a different model than the index, which degrades answers without any error.
+25. The agent's chat deployment (`Agent__ChatDeployment`) exists on the Azure OpenAI account.
+26. The agent's managed identity holds *Search Index Data Reader* on the search service and *Cognitive
+    Services OpenAI User* on the Azure OpenAI account, assigned at the resource or a parent scope.
+
+If a service is not found, its dependent checks are skipped; the missing service is the reported failure.
+Checks 15–26 need only *Reader* on the resource group, which the pipeline identity already has.
+
 ### 3.3 Deployment (F10)
 
 F10 runs four steps in order.
@@ -438,7 +463,6 @@ The resources below are created by the templates in `infra/` (see 4.9), except w
 - Heading anchors follow MkDocs IDs, which can differ from GitHub or Azure DevOps. With
   `build.validateAnchors` set to `warn`, a mismatched anchor fails the strict build.
 - Site search runs in the browser. The index size at 5,000 pages has not been measured.
-- F9 does not yet check the search and Azure OpenAI resources (public access, key authentication).
 - Availability and quota of the embedding model in Central US have not been verified.
 - F9b evaluates retrieval only until the agent API is deployed and `evaluation.agentEndpoint` is set. A keyword-only estimate over the sample set
   finds the expected page in the top 3 for 41 of 45 covered questions (0.911), just above the 0.9

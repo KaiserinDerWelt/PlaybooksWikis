@@ -64,6 +64,7 @@
     "embeddingDeployment": "${PLAYBOOK_EMBEDDING_DEPLOYMENT}",
     "embeddingModel": "text-embedding-3-small",
     "dimensions": 1536,
+    "location": "centralus",
     "batchSize": 16
   },
 
