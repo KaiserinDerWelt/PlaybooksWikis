@@ -4,7 +4,7 @@
 | --- | --- |
 | Owner | KaiserinDerWelt |
 | Created | 2026-11-23 |
-| Status | Content pipeline (F1–F11, including F9a, F9b and the F10 agent index switch and index clean-up), sample data, agent API and its deployment pipeline implemented, not yet run against Azure. Infrastructure (Bicep) and chat panel not started. |
+| Status | Content pipeline (F1–F11, including F9a, F9b and the F10 agent index switch and index clean-up), sample data, agent API and its deployment pipeline implemented, not yet run against Azure. Chat panel built and disabled until its authentication is confirmed in a test environment. Infrastructure (Bicep) not started. |
 | Related | [architecture.md](architecture.md) |
 
 ## 1. Summary
@@ -228,6 +228,7 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 | Questions or answers written to logs | Incident details exposed outside the SOC | Content-free telemetry schema; criterion 15 |
 | Sample content mistaken for real guidance | Fictional steps used in a real incident | `dummy: true` front matter, banner on every page, README notice |
 | Token cost grows with usage | Budget overrun | Per-user rate limit; budget alert on the resource group |
+| Token theft through script injected into a playbook | An attacker calls the agent as the analyst | F3 rejects active content; Content Security Policy with script hashes; the token is kept in memory only and is valid for the agent's audience only |
 | Agent answers from a different release than the site | Citations point to sections that changed or no longer exist | The switch runs only after the site's production checks pass; every run compares the agent's index with the production manifest and switches when they differ; rollback switches the agent back; the remaining window is the agent's restart, typically under a minute |
 | Pipeline identity misused to query the agent | Answers from an unreleased index; requests outside the rate limit | Index choice honoured only for the object IDs in `PipelinePrincipalIds`; the agent is read-only; the pipeline identity is usable only through workload identity federation from the dedicated pipeline |
 
@@ -272,10 +273,10 @@ Each playbook carries `dummy: true` in its front matter. See [samples/playbooks/
 | 1 | `PlaybookSite` PowerShell module with sample configuration | F1–F11, F9a, F9b and the F10 agent index switch and clean-up implemented; not yet run against Azure |
 | 2 | Azure Pipelines definitions: content (`publish-playbooks.yml`) and agent API (`agent-api.yml`) | Written (reference only) |
 | 3 | Bicep for the SOC resource group: plan, app, slot, private endpoint, NSG, DNS link, agent, search, model, policy assignment | Not started |
-| 4 | Pester test suite | Implemented (95 tests) |
+| 4 | Pester test suite | Implemented (115 tests) |
 | 5 | Setup runbook: Entra app and assignment, peering, RBAC, first deployment | Not started |
 | 6 | Report from the first `-WhatIf` run against the sample playbooks | Not started |
 | 7 | Evidence for acceptance criteria 4–9 and 14 | Not started |
-| 8 | Agent API with four tools and the site chat panel | Agent API implemented (33 tests) with a deployment pipeline; chat panel not started; not yet deployed |
+| 8 | Agent API with four tools and the site chat panel | Agent API implemented (33 tests) with a deployment pipeline; chat panel built, disabled until the token and CORS spike passes; not yet deployed |
 | 9 | 50 fictional playbooks in `samples/playbooks/` | Complete |
 | 10 | Evaluation set (60 questions) and baseline report | Question set complete; baseline report needs a run against Azure |

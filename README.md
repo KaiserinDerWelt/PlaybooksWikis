@@ -42,11 +42,11 @@ the run before deployment (fail-closed). A report is written on every run, inclu
 | --- | --- |
 | F1 Inventory | Enumerate and hash source files |
 | F2 NormalizeNames | Map file and folder names to URL-safe slugs; reject collisions |
-| F3 NormalizeContent | Convert to UTF-8/LF, validate front matter, add a missing H1 |
+| F3 NormalizeContent | Convert to UTF-8/LF, validate front matter, add a missing H1; reject scripts and other active content |
 | F4 LinksAndAssets | Rewrite relative links and images to site paths; reject unresolved targets |
 | F5 SecretScan | Pattern-based detection of credentials, tokens, internal IPs and host names |
 | F6 Navigation | Generate `mkdocs.yml`, navigation, home page and `web.config` |
-| F7 Build | `mkdocs build --strict`, content manifest, zip package |
+| F7 Build | `mkdocs build --strict`, Content Security Policy, content manifest, zip package |
 | F8 Diff | Compare the manifest with the one in production |
 | F9 Preflight | Read-only verification of network, authentication and Entra assignment settings |
 | F9a Index | Chunk pages by heading, embed new or changed chunks, build the release's Azure AI Search index |
@@ -61,6 +61,7 @@ Stage details and the checks performed by F9 are in [docs/architecture.md](docs/
 - PowerShell 7.4 or later
 - Pester 5.5 or later
 - Python 3 with the packages in `requirements.txt` (MkDocs 1.6, Material for MkDocs 9.7)
+- Node.js 22 or later, for the chat panel tests only (`node --test "tests/chat/*.test.mjs"`)
 - For stages F8 to F10 only: Az.Accounts and Az.Websites, and an authenticated Azure context
 - For F9a: an Azure AI Search service and an Azure OpenAI embedding deployment, reachable from the pipeline agent
 - For the agent API: .NET 10 SDK
@@ -141,6 +142,10 @@ switch with a warning. An unset `PLAYBOOK_AGENT_APP_NAME` stops remote runs, lik
 Pipeline runs must not overlap: set an exclusive lock on the `soc-playbooks-prod` environment, so index
 clean-up cannot delete an index that another run is still evaluating.
 
+The `chat` section turns on the chat panel (`enabled`, default false) and sets the agent URL the browser
+calls (`agentEndpoint`, default `evaluation.agentEndpoint`). Keep it disabled until the token and CORS
+behaviour is confirmed in a test environment; see [docs/architecture.md §4.10](docs/architecture.md#410-chat-panel).
+
 Secret-scan findings can be suppressed individually by adding their fingerprint (shown in the report)
 to `secretScan.allowlist`, after review confirms a false positive.
 
@@ -149,11 +154,11 @@ to `secretScan.allowlist`, after review confirms a false positive.
 | Item | State |
 | --- | --- |
 | Module, stages F1 to F11 | Implemented; not yet run against Azure |
-| Pester tests | Implemented; 95 tests passing |
+| Pester tests | Implemented; 115 tests passing |
 | Agent API | Implemented; 33 xUnit tests passing; not yet deployed |
 | Agent API pipeline (`agent-api.yml`) | Written (reference only) |
 | Agent index switch and index clean-up (F10) | Implemented; not yet run against Azure |
-| Site chat panel | Not started |
+| Site chat panel | Built, with 9 Node tests; disabled until its authentication is confirmed in a test environment |
 | Architecture and task definition | Written |
 | Sample playbooks (50) and evaluation set (60 questions) | Complete; the sample set builds offline with no errors |
 | Search indexing (F9a) | Implemented; not yet run against Azure |

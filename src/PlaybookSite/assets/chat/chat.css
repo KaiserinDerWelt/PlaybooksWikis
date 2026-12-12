@@ -1,0 +1,61 @@
+/* Chat panel. Uses Material's CSS variables so it follows the light and dark palette. */
+.pb-chat-toggle {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 5;
+  padding: 0.6rem 1rem;
+  border: 0;
+  border-radius: 1.2rem;
+  background: var(--md-primary-fg-color);
+  color: var(--md-primary-bg-color);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+.pb-chat-toggle:focus-visible,
+.pb-chat-panel :focus-visible { outline: 2px solid var(--md-accent-fg-color); outline-offset: 2px; }
+.pb-chat-panel {
+  position: fixed;
+  right: 1rem;
+  bottom: 3.6rem;
+  z-index: 5;
+  width: min(26rem, calc(100vw - 2rem));
+  max-height: 70vh;
+  overflow: auto;
+  padding: 0.8rem;
+  border: 1px solid var(--md-default-fg-color--lightest);
+  border-radius: 0.4rem;
+  background: var(--md-default-bg-color);
+  color: var(--md-default-fg-color);
+  box-shadow: var(--md-shadow-z2);
+  font-size: 0.7rem;
+}
+.pb-chat-form { display: grid; grid-template-columns: 1fr auto; gap: 0.4rem; align-items: end; }
+.pb-chat-label { grid-column: 1 / -1; font-weight: 700; }
+.pb-chat-input {
+  grid-column: 1 / -1;
+  width: 100%;
+  resize: vertical;
+  padding: 0.4rem;
+  border: 1px solid var(--md-default-fg-color--lighter);
+  border-radius: 0.2rem;
+  background: var(--md-default-bg-color);
+  color: inherit;
+  font: inherit;
+}
+.pb-chat-counter { color: var(--md-default-fg-color--light); }
+.pb-chat-submit {
+  padding: 0.4rem 0.9rem;
+  border: 0;
+  border-radius: 0.2rem;
+  background: var(--md-primary-fg-color);
+  color: var(--md-primary-bg-color);
+  font: inherit;
+  cursor: pointer;
+}
+.pb-chat-submit:disabled { opacity: 0.5; cursor: wait; }
+.pb-chat-answer { white-space: pre-wrap; }
+.pb-chat-refusal { padding: 0.4rem 0.6rem; border-left: 0.2rem solid var(--md-accent-fg-color); }
+.pb-chat-error { color: var(--md-typeset-del-color, #c62828); }
+.pb-chat-advisory, .pb-chat-status { color: var(--md-default-fg-color--light); font-style: italic; }

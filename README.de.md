@@ -48,11 +48,11 @@ Bericht geschrieben, auch bei fehlgeschlagenen.
 | --- | --- |
 | F1 Inventory | Quelldateien erfassen und Hashwerte bilden |
 | F2 NormalizeNames | Datei- und Ordnernamen auf URL-taugliche Slugs abbilden; Kollisionen ablehnen |
-| F3 NormalizeContent | In UTF-8/LF umwandeln, Front Matter prüfen, fehlende H1 ergänzen |
+| F3 NormalizeContent | In UTF-8/LF umwandeln, Front Matter prüfen, fehlende H1 ergänzen; Skripte und andere aktive Inhalte ablehnen |
 | F4 LinksAndAssets | Relative Links und Bilder auf Website-Pfade umschreiben; nicht auflösbare Ziele ablehnen |
 | F5 SecretScan | Musterbasierte Erkennung von Zugangsdaten, Tokens, internen IP-Adressen und Hostnamen |
 | F6 Navigation | `mkdocs.yml`, Navigation, Startseite und `web.config` erzeugen |
-| F7 Build | `mkdocs build --strict`, Inhaltsmanifest, ZIP-Paket |
+| F7 Build | `mkdocs build --strict`, Content Security Policy, Inhaltsmanifest, ZIP-Paket |
 | F8 Diff | Manifest mit dem Manifest in Produktion vergleichen |
 | F9 Preflight | Rein lesende Prüfung der Netzwerk-, Authentifizierungs- und Entra-Zuweisungseinstellungen |
 | F9a Index | Seiten nach Überschriften in Chunks zerlegen, neue oder geänderte Chunks einbetten, den Azure-AI-Search-Index des Releases aufbauen |
@@ -67,6 +67,7 @@ Details zu den Stufen und den Prüfungen von F9 stehen in [docs/architecture.md]
 - PowerShell 7.4 oder neuer
 - Pester 5.5 oder neuer
 - Python 3 mit den Paketen aus `requirements.txt` (MkDocs 1.6, Material for MkDocs 9.7)
+- Node.js 22 oder neuer, nur für die Tests des Chat-Panels (`node --test "tests/chat/*.test.mjs"`)
 - Nur für die Stufen F8 bis F10: Az.Accounts und Az.Websites sowie ein angemeldeter Azure-Kontext
 - Für F9a: ein Azure-AI-Search-Dienst und ein Azure-OpenAI-Embedding-Deployment, die vom Pipeline-Agenten aus erreichbar sind
 - Für die Agent-API: .NET 10 SDK
@@ -152,6 +153,11 @@ Pipeline-Läufe dürfen sich nicht überschneiden: Auf der Umgebung `soc-playboo
 Sperre (Exclusive Lock) einrichten, damit die Bereinigung keinen Index löscht, den ein anderer Lauf noch
 evaluiert.
 
+Der Abschnitt `chat` schaltet das Chat-Panel ein (`enabled`, Standard: false) und legt die URL des Agenten
+fest, die der Browser aufruft (`agentEndpoint`, Standard: `evaluation.agentEndpoint`). Das Panel
+ausgeschaltet lassen, bis das Token- und CORS-Verhalten in einer Testumgebung bestätigt ist; siehe
+[docs/architecture.md §4.10](docs/architecture.md#410-chat-panel).
+
 Funde des Secret-Scans lassen sich einzeln unterdrücken, indem ihr Fingerabdruck (im Bericht angegeben)
 in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalarm bestätigt hat.
 
@@ -160,11 +166,11 @@ in `secretScan.allowlist` eingetragen wird, nachdem eine Prüfung einen Fehlalar
 | Element | Stand |
 | --- | --- |
 | Modul, Stufen F1 bis F11 | Implementiert; noch nicht gegen Azure ausgeführt |
-| Pester-Tests | Implementiert; 95 Tests erfolgreich |
+| Pester-Tests | Implementiert; 115 Tests erfolgreich |
 | Agent-API | Implementiert; 33 xUnit-Tests erfolgreich; noch nicht bereitgestellt |
 | Pipeline der Agent-API (`agent-api.yml`) | Verfasst (nur als Referenz) |
 | Indexwechsel des Agenten und Bereinigung alter Indizes (F10) | Implementiert; noch nicht gegen Azure ausgeführt |
-| Chat-Panel der Website | Nicht begonnen |
+| Chat-Panel der Website | Umgesetzt, mit 9 Node-Tests; ausgeschaltet, bis seine Authentifizierung in einer Testumgebung bestätigt ist |
 | Architektur und Aufgabendefinition | Verfasst |
 | Beispiel-Playbooks (50) und Evaluierungsdatensatz (60 Fragen) | Abgeschlossen; die Beispieldaten bauen offline fehlerfrei |
 | Suchindexierung (F9a) | Implementiert; noch nicht gegen Azure ausgeführt |

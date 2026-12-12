@@ -519,6 +519,105 @@ InModuleScope PlaybookSite {
         }
     }
 
+    Describe 'Chat panel: active content, CSP and preflight' {
+        Context 'Find-PlaybookActiveContent' {
+            It 'flags <construct>' -ForEach @(
+                @{ construct = 'script element'; text = "# T`n`n<script>alert(1)</script>"; line = 3 }
+                @{ construct = 'iframe element'; text = "<IFRAME src='x'></IFRAME>"; line = 1 }
+                @{ construct = 'object element'; text = "a`n< object data='x'>"; line = 2 }
+                @{ construct = 'inline event handler'; text = '<img src="a.png" onerror="steal()">'; line = 1 }
+                @{ construct = 'javascript: URL'; text = '[click](javascript:alert(1))'; line = 1 }
+            ) {
+                $found = @(Find-PlaybookActiveContent -Text $text)
+                $found.Count | Should -BeGreaterOrEqual 1
+                $found[0].Line | Should -Be $line
+            }
+            It 'ignores fenced code, inline code and ordinary text' {
+                $text = "# Detection`n`nRun ``<script>`` checks and look for ``onload=`` in the HTML.`n`n" + '```html' + "`n<script>alert(1)</script>`n" + '```' + "`n`nThe word onerror alone is fine, as is <b>bold</b>."
+                @(Find-PlaybookActiveContent -Text $text).Count | Should -Be 0
+            }
+        }
+
+        Context 'Content Security Policy' {
+            It 'allows only the site, the given hashes and, with chat, the agent' {
+                $csp = New-PlaybookContentSecurityPolicy -ScriptHashes @("'sha256-abc='") -AgentOrigin 'https://agent.example'
+                $csp | Should -Match "script-src 'self' 'sha256-abc='; "
+                $csp | Should -Match "connect-src 'self' https://agent.example; "
+                $csp | Should -Match "frame-ancestors 'none'"
+                ($csp -split ';' | Where-Object { $_ -match 'script-src' }) | Should -Not -Match 'unsafe-inline'
+                New-PlaybookContentSecurityPolicy | Should -Match "connect-src 'self'; "
+            }
+            It 'writes the policy into a well-formed web.config' {
+                $xml = [xml](Get-PlaybookWebConfig -ContentSecurityPolicy (New-PlaybookContentSecurityPolicy -ScriptHashes @("'sha256-a+b/c='")))
+                $header = $xml.configuration.'system.webServer'.httpProtocol.customHeaders.add | Where-Object name -eq 'Content-Security-Policy'
+                $header.value | Should -Match "'sha256-a\+b/c='"
+                ([xml](Get-PlaybookWebConfig)).configuration.'system.webServer'.httpProtocol.customHeaders.add.name | Should -Not -Contain 'Content-Security-Policy'
+            }
+            It 'hashes inline scripts and skips external ones' {
+                $site = Join-Path $TestDrive 'csp-site'
+                New-Item -ItemType Directory -Path (Join-Path $site 'a') -Force | Out-Null
+                Set-Content (Join-Path $site 'index.html') '<script>var a=1;</script><script src="x.js"></script><script id="__config" type="application/json">{"base":"."}</script>' -NoNewline
+                Set-Content (Join-Path $site 'a/index.html') '<SCRIPT>var a=1;</SCRIPT>' -NoNewline
+                $expected = "'sha256-$([Convert]::ToBase64String([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes('var a=1;'))))'"
+                $hashes = @(Get-PlaybookInlineScriptHashes -SitePath $site)
+                $hashes.Count | Should -Be 2
+                $hashes | Should -Contain $expected
+            }
+        }
+
+        Context 'Configuration' {
+            It 'needs an https agent origin when chat is enabled' {
+                $src = Join-Path $TestDrive 'chat-src'
+                New-Item -ItemType Directory -Path $src -Force | Out-Null
+                $path = Join-Path $TestDrive 'chat.json'
+                @{ sourcePath = $src; workPath = (Join-Path $TestDrive 'chat-work'); chat = @{ enabled = $true } } | ConvertTo-Json | Set-Content $path
+                { Read-PlaybookConfig -Path $path } | Should -Throw '*chat.enabled*'
+                @{ sourcePath = $src; workPath = (Join-Path $TestDrive 'chat-work'); chat = @{ enabled = $true }; evaluation = @{ agentEndpoint = 'https://agent.example/'; agentAudience = 'api://x' } } |
+                    ConvertTo-Json | Set-Content $path
+                Get-PlaybookChatEndpoint -Config (Read-PlaybookConfig -Path $path) | Should -Be 'https://agent.example'
+            }
+        }
+
+        Context 'Test-PlaybookChatPreflight' {
+            BeforeEach {
+                $script:chatFx = @{
+                    auth = @{ properties = @{ login = @{ tokenStore = @{ enabled = $true } }
+                            identityProviders = @{ azureActiveDirectory = @{ login = @{ loginParameters = @('scope=openid profile offline_access api://c/user_impersonation') } } } } }
+                    web  = @{ properties = @{ cors = @{ allowedOrigins = @('https://site.example'); supportCredentials = $false } } }
+                }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/site/config/authsettingsV2' } { $script:chatFx.auth }
+                Mock Invoke-PlaybookArmGet -ParameterFilter { $Path -like '*/sites/agent/config/web' } { $script:chatFx.web }
+                Mock Get-PlaybookHostName { 'site.example' }
+                $script:chatConfig = @{ azure = @{ subscriptionId = 's'; resourceGroup = 'rg'; appName = 'site'; slot = 'staging'; clientId = 'c' }
+                    agent = @{ appName = 'agent'; slot = 'staging' }; chat = @{ enabled = $true } }
+            }
+            It 'passes with the token store, the agent scope and CORS for the site only' {
+                @(Test-PlaybookChatPreflight -Config $script:chatConfig | Where-Object { -not $_.Passed }).Count | Should -Be 0
+            }
+            It 'fails without the token store or the scope' {
+                $script:chatFx.auth.properties.identityProviders.azureActiveDirectory.login.loginParameters = @('scope=openid profile')
+                (Test-PlaybookChatPreflight -Config $script:chatConfig)[0].Passed | Should -BeFalse
+                $script:chatFx.auth.properties.login.tokenStore.enabled = $false
+                (Test-PlaybookChatPreflight -Config $script:chatConfig)[0].Passed | Should -BeFalse
+            }
+            It 'fails on a CORS wildcard, an extra origin or credentials' -ForEach @(
+                @{ origins = @('*'); credentials = $false }
+                @{ origins = @('https://site.example', 'https://other.example'); credentials = $false }
+                @{ origins = @('https://site.example'); credentials = $true }
+                @{ origins = @(); credentials = $false }
+            ) {
+                $script:chatFx.web.properties.cors = @{ allowedOrigins = $origins; supportCredentials = $credentials }
+                (Test-PlaybookChatPreflight -Config $script:chatConfig)[1].Passed | Should -BeFalse
+            }
+            It 'fails the CORS check when no agent app is configured' {
+                $script:chatConfig.agent.appName = ''
+                $checks = @(Test-PlaybookChatPreflight -Config $script:chatConfig)
+                $checks[1].Passed | Should -BeFalse
+                $checks[1].Detail | Should -Be 'agent.appName is not set.'
+            }
+        }
+    }
+
     Describe 'F10 agent switch and index clean-up' {
         BeforeAll {
             # Az commands the module calls; stubbed so they can be mocked when Az is not installed.
@@ -827,6 +926,50 @@ Describe 'Sample data' -Tag 'Integration' {
         $report.counts.findings | Should -Be 0
         @($report.warnings.Code | Sort-Object) | Should -Be @('TitleAdded', 'TitleAdded', 'Transcoded', 'Transcoded')
         $report.searchIndex | Should -Match '^playbooks-[0-9a-f]{12}$'
+    }
+
+    It 'writes a CSP that hashes every inline script of the built site, without chat assets by default' {
+        if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
+        $site = Join-Path $TestDrive 'playbooksite.config/site'
+        $webConfig = [xml](Get-Content (Join-Path $site 'web.config') -Raw)
+        $csp = ($webConfig.configuration.'system.webServer'.httpProtocol.customHeaders.add | Where-Object name -eq 'Content-Security-Policy').value
+        $csp | Should -Match "connect-src 'self'; "
+        $hashes = InModuleScope PlaybookSite -Parameters @{ Site = $site } { param($Site) Get-PlaybookInlineScriptHashes -SitePath $Site }
+        @($hashes).Count | Should -BeGreaterThan 0
+        foreach ($h in $hashes) { $csp | Should -Match ([regex]::Escape($h)) }
+        Test-Path (Join-Path $site 'assets/chat') | Should -BeFalse
+    }
+
+    It 'adds the chat panel and the agent origin when chat is enabled' {
+        if (-not $canBuild) { Set-ItResult -Skipped -Because 'MkDocs is not installed'; return }
+        $cfg = New-TestConfig 'playbooksite.config.json' 'samples/playbooks'
+        $json = Get-Content $cfg -Raw | ConvertFrom-Json -AsHashtable
+        $json.chat = @{ enabled = $true; agentEndpoint = 'https://agent.example' }
+        $json.workPath = Join-Path $TestDrive 'chat-enabled'
+        $json | ConvertTo-Json -Depth 10 | Set-Content $cfg
+        $r = Publish-PlaybookSite -ConfigPath $cfg -Offline
+        $r.Result | Should -Be 'ValidatedOffline'
+        $site = Join-Path $TestDrive 'chat-enabled/site'
+        foreach ($f in 'chat.js', 'chat-core.js', 'chat.css', 'config.js') { Test-Path (Join-Path $site "assets/chat/$f") | Should -BeTrue -Because $f }
+        Get-Content (Join-Path $site 'assets/chat/config.js') -Raw | Should -Match '"https://agent.example"'
+        Get-Content (Join-Path $site 'index.html') -Raw | Should -Match '<script src="assets/chat/chat.js" type="module">'
+        Get-Content (Join-Path $site 'web.config') -Raw | Should -Match "connect-src 'self' https://agent.example; "
+    }
+
+    It 'fails at F3 on a page with active content, naming the page and line' {
+        $src = Join-Path $TestDrive 'active-src'
+        New-Item -ItemType Directory -Path $src -Force | Out-Null
+        Set-Content (Join-Path $src 'page.md') "# Page`n`nText`n<script>fetch('/.auth/me')</script>"
+        $cfg = New-TestConfig 'playbooksite.config.json' 'samples/playbooks'
+        $json = Get-Content $cfg -Raw | ConvertFrom-Json -AsHashtable
+        $json.sourcePath = $src
+        $json.workPath = Join-Path $TestDrive 'active-work'
+        $json | ConvertTo-Json -Depth 10 | Set-Content $cfg
+        { Publish-PlaybookSite -ConfigPath $cfg -Offline } | Should -Throw '*NormalizeContent*'
+        $report = Get-Content (Join-Path $TestDrive 'active-work/report/report.json') -Raw | ConvertFrom-Json
+        $report.errors[0].Code | Should -Be 'ActiveContent'
+        $report.errors[0].Path | Should -Be 'page.md:4'
+        $report | ConvertTo-Json -Depth 10 | Should -Not -Match 'auth/me'
     }
 
     It 'chunks the built pages with anchors that exist in the generated HTML' {

@@ -43,11 +43,11 @@ cannot reach that endpoint, so the pipeline runs on a self-hosted agent inside t
 | --- | --- | --- |
 | F1 Inventory | Lists and hashes source files. Skips hidden files and folders and paths matching `exclude`. | No `.md` files are found |
 | F2 NormalizeNames | Converts file and folder names to lowercase ASCII slugs (`Contención Inicial.md` → `contencion-inicial.md`). `README.md` and `index.md` become `index.md`. Non-page files are placed under `assets/`. | Two sources map to the same target |
-| F3 NormalizeContent | Decodes UTF-8, UTF-16 LE/BE, and optionally a fallback encoding (`windows-1252` by default). Writes UTF-8 without BOM and LF line endings. Keeps or strips front matter. Adds an H1 from the file name if none exists. | Invalid encoding; unclosed front matter |
+| F3 NormalizeContent | Decodes UTF-8, UTF-16 LE/BE, and optionally a fallback encoding (`windows-1252` by default). Writes UTF-8 without BOM and LF line endings. Keeps or strips front matter. Adds an H1 from the file name if none exists. Rejects active content outside code: `<script>`, `<iframe>`, `<object>`, `<embed>`, inline event handlers and `javascript:` URLs. | Invalid encoding; unclosed front matter; active content |
 | F4 LinksAndAssets | Rewrites inline links, images, reference definitions and HTML `src`/`href` attributes to site paths. Copies only referenced assets. Ignores code blocks and inline code. | Unresolved link target; external link when `links.allowExternal` is false |
 | F5 SecretScan | Scans every line, including code blocks, for private keys, AWS keys, GitHub and Slack tokens, Azure storage keys and SAS signatures, JWTs, password and secret assignments, IP addresses in `internalCidrs`, host names under `internalDomainSuffixes`, and any `extraRules`. | Any finding with action `block` that is not allowlisted |
 | F6 Navigation | Generates `mkdocs.yml`, the navigation tree (folder index first, then the order in `_order.txt`, then alphabetical), a home page if the source has none, and `web.config`. | — |
-| F7 Build | Runs `mkdocs build --strict`. Writes `_manifest.json` (per-page hashes and an overall content hash) and `site.zip`. | Any MkDocs warning or non-zero exit |
+| F7 Build | Runs `mkdocs build --strict`. Writes the Content Security Policy into `web.config` with the hashes of the inline scripts in the built pages, then `_manifest.json` (per-page hashes and an overall content hash) and `site.zip`. | Any MkDocs warning or non-zero exit |
 | F8 Diff | Reads the production manifest through Kudu and classifies pages as added, changed, removed or unchanged. | — (no change ends the run without deploying) |
 | F9 Preflight | Read-only configuration checks, listed in 3.2. | Any failed check |
 | F9a Index | Splits pages into heading-level chunks, embeds new or changed chunks with Azure OpenAI, and builds the release's Azure AI Search index. Runs when `search.enabled` is true; details in 3.5. | Any request or upload error; document count not matching after upload |
@@ -375,6 +375,29 @@ it served before the swap. Because `Agent__LiveIndexName` is a slot setting, the
 leaves production on its current index. The staging slot therefore needs its own copy of the required
 settings to start. The pipeline uses the same agent pool and service connection as the content pipeline.
 
+### 4.10 Chat panel
+
+With `chat.enabled`, F6 adds a panel to every page of the site (`src/PlaybookSite/assets/chat/`: plain
+JavaScript and CSS, no external requests). Analysts type a question; the answer is shown as text with the
+citations as links to the cited headings, and refusals as an escalation notice. Plan:
+[plans/chat-panel.md](plans/chat-panel.md).
+
+- **Authentication.** The site and the agent are different origins. The panel reads an access token for the
+  agent's audience from the site's own `/.auth/me` (App Service token store; the site's sign-in requests the
+  scope `api://<client id>/user_impersonation`) and calls `POST {chat.agentEndpoint}/api/ask` with
+  `Authorization: Bearer`. The agent's CORS setting allows the site's origin only, without credentials. The
+  token is kept in memory; on a 401 the panel calls `/.auth/refresh` once.
+- **Before enabling.** Whether App Service authentication on the agent accepts that token and lets the
+  CORS preflight through is a platform behaviour that must be confirmed in a test environment first
+  (plan step 1). `chat.enabled` stays false until then.
+- **Script injection.** A token readable by page scripts makes injected script a credential leak. F3 rejects
+  active content in playbooks, and every build sends a Content Security Policy: scripts only from the site and
+  Material's inline scripts by SHA-256 hash, connections only to the site and the agent, no framing.
+- **No content on the client.** Answers are rendered with `textContent`, never as HTML. Questions and answers
+  are not stored in the browser, and the panel sends no telemetry.
+- **Checks.** With chat enabled, F9 also verifies the site's token store and requested scope, and that the
+  agent's CORS allows exactly the site's origin without credentials.
+
 ## 5. Phase 2: incident triage (roadmap)
 
 ![Roadmap](images/roadmap.png)
@@ -417,7 +440,8 @@ security review. It starts only after phase 1 passes its evaluation gate.
 - F9b evaluates retrieval only until the agent API is deployed and `evaluation.agentEndpoint` is set. A keyword-only estimate over the sample set
   finds the expected page in the top 3 for 41 of 45 covered questions (0.911), just above the 0.9
   threshold; the hybrid query has not been measured against a real index.
-- The site's chat panel is not built.
+- The chat panel is built but disabled (`chat.enabled: false`) until the token and CORS behaviour is
+  confirmed in a test environment (4.10).
 - The rate limit is kept in memory per app instance; with several instances, each enforces its own limit.
 - The site swap and the agent index switch are not atomic. Between the swap and the end of the agent's
   restart, typically under a minute, the agent answers from the previous release's index, so a citation
